@@ -39,6 +39,7 @@ class CameraBoundaryConfig:
     line_id: str = "main"
     anomaly_thresholds: Optional[Dict[str, Any]] = None
     active: bool = True
+    touch_tolerance: float = 0.03           # fraction of the short frame edge
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -48,7 +49,8 @@ class CameraBoundaryConfig:
             "zones": self.zones,
             "line_id": self.line_id,
             "anomaly_thresholds": self.anomaly_thresholds,
-            "active": self.active
+            "active": self.active,
+            "touch_tolerance": self.touch_tolerance
         }
 
     @classmethod
@@ -60,7 +62,8 @@ class CameraBoundaryConfig:
             zones=data.get("zones", {}),
             line_id=data.get("line_id", "main"),
             anomaly_thresholds=data.get("anomaly_thresholds"),
-            active=data.get("active", True)
+            active=data.get("active", True),
+            touch_tolerance=data.get("touch_tolerance", 0.03)
         )
 
 
@@ -83,6 +86,10 @@ class BoundaryManager:
         self._anomaly_engines: Dict[str, AnomalyEngine] = {}
         self._default_thresholds = AnomalyThresholds()
         self._lock = threading.Lock()
+        # Events of an in-progress upload whose clips are cut from the file afterwards
+        self._deferred_clips: Dict[str, List[Tuple[str, float]]] = {}
+        # Wall-clock start of each upload; video offsets alone would date events to 1970
+        self._upload_started: Dict[str, float] = {}
 
         # Ensure directory exists and load configs
         os.makedirs(os.path.dirname(self.config_path) or ".", exist_ok=True)
@@ -192,13 +199,17 @@ class BoundaryManager:
             if camera_id:
                 if camera_id not in self._configs:
                     self._configs[camera_id] = CameraBoundaryConfig(camera_id=camera_id)
+                # A partial update keeps the other values
+                current = self._configs[camera_id].anomaly_thresholds or self._default_thresholds.to_dict()
+                thresholds = {**current, **thresholds}
                 self._configs[camera_id].anomaly_thresholds = thresholds
                 if camera_id in self._anomaly_engines:
                     self._anomaly_engines[camera_id].update_thresholds(thresholds)
                 self._save_configs()
                 return self._configs[camera_id].anomaly_thresholds
             else:
-                self._default_thresholds = AnomalyThresholds.from_dict(thresholds)
+                self._default_thresholds = AnomalyThresholds.from_dict(
+                    {**self._default_thresholds.to_dict(), **thresholds})
                 for eng in self._anomaly_engines.values():
                     eng.update_thresholds(thresholds)
                 return self._default_thresholds.to_dict()
@@ -219,6 +230,13 @@ class BoundaryManager:
                 self._anomaly_engines[camera_id] = AnomalyEngine(thresholds=thresholds)
             return self._anomaly_engines[camera_id]
 
+    def _reset_camera_state(self, camera_id: str) -> None:
+        """A new video restarts at t=0, so tracks and cooldowns must not carry over."""
+        with self._lock:
+            self._crossing_engines.pop(camera_id, None)
+            self._anomaly_engines.pop(camera_id, None)
+            self._upload_started[camera_id] = time.time()
+
     def process_frame(
         self,
         camera_id: str,
@@ -226,7 +244,8 @@ class BoundaryManager:
         observations: List[TrackObservation],
         timestamp: Optional[float] = None,
         frame_shape: Optional[Tuple[int, int]] = None,
-        track_to_identity: Optional[Dict[int, Any]] = None
+        track_to_identity: Optional[Dict[int, Any]] = None,
+        live: bool = True
     ) -> Tuple[List[CrossingEvent], List[AnomalyEvent]]:
         """
         Processes track observations for a given camera frame.
@@ -241,7 +260,7 @@ class BoundaryManager:
         # Determine frame dimensions
         if frame is not None:
             h, w = frame.shape[:2]
-            if self.clip_manager is not None:
+            if live and self.clip_manager is not None:
                 self.clip_manager.add_frame(camera_id, frame, now)
         elif frame_shape is not None:
             h, w = frame_shape
@@ -306,7 +325,8 @@ class BoundaryManager:
             camera_id=camera_id,
             crossing_events=all_crossing_events,
             anomaly_events=all_anomaly_events,
-            track_to_identity=track_to_identity
+            track_to_identity=track_to_identity,
+            live=live
         )
 
         return all_crossing_events, all_anomaly_events
@@ -316,10 +336,12 @@ class BoundaryManager:
         camera_id: str,
         crossing_events: List[CrossingEvent],
         anomaly_events: List[AnomalyEvent],
-        track_to_identity: Optional[Dict[int, Any]] = None
+        track_to_identity: Optional[Dict[int, Any]] = None,
+        live: bool = True
     ) -> None:
         if self.event_hub is None:
             return
+        time_base = 0.0 if live else self._upload_started.get(camera_id, 0.0)
 
         def resolve_identity(tid: int) -> Tuple[Optional[str], Optional[str]]:
             if not track_to_identity or tid not in track_to_identity:
@@ -355,7 +377,7 @@ class BoundaryManager:
                 event_type=ev_type,
                 subsystem="BOUNDARY",
                 camera_id=camera_id,
-                timestamp=ev.timestamp,
+                timestamp=ev.timestamp + time_base,
                 severity=severity,
                 direction=ev.direction,
                 track_id=ev.track_id,
@@ -364,9 +386,12 @@ class BoundaryManager:
                 details=details,
                 confidence=ev.confidence,
                 generate_clip=True,
-                metadata=meta
+                metadata=meta,
+                defer_clip=not live
             )
             ev.event_id = rec.id if rec else None
+            if not live and rec:
+                self._deferred_clips.setdefault(camera_id, []).append((rec.id, rec.timestamp - time_base))
 
         for a_ev in anomaly_events:
             person_id, display_name = resolve_identity(a_ev.track_id)
@@ -379,11 +404,11 @@ class BoundaryManager:
             if display_name:
                 details += f" [Identified: {display_name}]"
 
-            self.event_hub.log_event(
+            rec = self.event_hub.log_event(
                 event_type=a_ev.event_type,
                 subsystem="BOUNDARY",
                 camera_id=camera_id,
-                timestamp=a_ev.timestamp,
+                timestamp=a_ev.timestamp + time_base,
                 severity=a_ev.severity,
                 track_id=a_ev.track_id,
                 person_id=person_id,
@@ -391,8 +416,11 @@ class BoundaryManager:
                 details=details,
                 confidence=1.0,
                 generate_clip=True,
-                metadata=meta
+                metadata=meta,
+                defer_clip=not live
             )
+            if not live and rec:
+                self._deferred_clips.setdefault(camera_id, []).append((rec.id, rec.timestamp - time_base))
 
     def process_uploaded_video(
         self,
@@ -410,6 +438,9 @@ class BoundaryManager:
         Enforces strict semantic separation between Line Crossings, Zone Transitions, and Anomaly Indicators.
         """
         cam_id = camera_id or f"upload_{int(time.time())}"
+        self._reset_camera_state(cam_id)
+        self._deferred_clips.pop(cam_id, None)
+        first_ts = last_ts = None
 
         # Apply temporary line config if specified
         if line is not None:
@@ -439,7 +470,8 @@ class BoundaryManager:
                     camera_id=cam_id,
                     frame=frame,
                     observations=obs_list,
-                    timestamp=ts
+                    timestamp=ts,
+                    live=False  # clips are cut below; a live request would write the same file
                 )
                 recorded_crossings.extend(crs)
                 recorded_anomalies.extend(anm)
@@ -468,7 +500,8 @@ class BoundaryManager:
                 if not ret:
                     break
                 ts = frame_idx / fps
-                captured_frames.append((ts, frame))
+                first_ts = ts if first_ts is None else first_ts
+                last_ts = ts
 
                 # Run real detector + tracker on the frame
                 observations = tracking_adapter.detect_and_track(frame, timestamp=ts)
@@ -478,7 +511,8 @@ class BoundaryManager:
                     camera_id=cam_id,
                     frame=frame,
                     observations=observations,
-                    timestamp=ts
+                    timestamp=ts,
+                    live=False
                 )
                 recorded_crossings.extend(crs)
                 recorded_anomalies.extend(anm)
@@ -489,19 +523,21 @@ class BoundaryManager:
 
         # Compile offline clips for all detected events via clip_manager if present
         if self.clip_manager is not None and self.event_hub is not None:
-            events = self.event_hub.list_events(camera_id=cam_id, limit=500)
-            for ev in events:
-                if ev.clip_status == "PENDING":
-                    clip_filename = f"event_{ev.id}.mp4"
-                    clip_out_path = os.path.join(self.clip_manager.output_dir, clip_filename)
+            if precomputed_frames_and_tracks is None:
+                clips = self.clip_manager.extract_clips_from_video(
+                    video_path, self._deferred_clips.pop(cam_id, []), fps)
+                for event_id, (ok, path) in clips.items():
+                    self.event_hub.update_clip_status(event_id, path, success=ok)
+            else:
+                for event_id, event_time in self._deferred_clips.pop(cam_id, []):
                     ok, generated_path = self.clip_manager.extract_offline_clip(
                         frames_with_timestamps=captured_frames,
-                        event_time=ev.timestamp,
-                        output_path=clip_out_path,
-                        event_id=ev.id,
+                        event_time=event_time,
+                        output_path=os.path.join(self.clip_manager.output_dir, f"event_{event_id}.mp4"),
+                        event_id=event_id,
                         fps=fps
                     )
-                    self.event_hub.update_clip_status(ev.id, generated_path, success=ok)
+                    self.event_hub.update_clip_status(event_id, generated_path, success=ok)
 
         # ── Explicit Semantic Separation ───────────────────────────────────────────
         # 1. Line Crossings (Only INTRUDING and RETREATING)
@@ -519,7 +555,10 @@ class BoundaryManager:
         for a in recorded_anomalies:
             anomalies_by_type[a.event_type] = anomalies_by_type.get(a.event_type, 0) + 1
 
-        duration = (captured_frames[-1][0] - captured_frames[0][0]) if len(captured_frames) > 1 else 0.0
+        if precomputed_frames_and_tracks is not None:
+            duration = (captured_frames[-1][0] - captured_frames[0][0]) if len(captured_frames) > 1 else 0.0
+        else:
+            duration = (last_ts - first_ts) if last_ts is not None else 0.0
 
         return {
             "status": "success",
@@ -596,6 +635,8 @@ class BoundaryManager:
         import cv2, json
         
         cam_id = camera_id or f"upload_{int(time.time())}"
+        self._reset_camera_state(cam_id)
+        self._deferred_clips.pop(cam_id, None)
         
         if line is not None:
             self.set_boundary_line(
@@ -605,7 +646,7 @@ class BoundaryManager:
                 x2=line["x2"],
                 y2=line["y2"],
                 restricted_side=restricted_side,
-                
+                touch_tolerance=touch_tolerance
             )
             
         if not os.path.exists(video_path):
@@ -627,7 +668,6 @@ class BoundaryManager:
         fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
         if fps_override: fps = fps_override
         
-        captured_frames = []
         recorded_crossings = []
         recorded_anomalies = []
         
@@ -639,15 +679,14 @@ class BoundaryManager:
             if not ret: break
             
             ts = frame_idx / fps
-            captured_frames.append((ts, frame))
-            
             observations = tracking_adapter.detect_and_track(frame, timestamp=ts)
             
             crs, anm = self.process_frame(
                 camera_id=cam_id,
                 frame=frame,
                 observations=observations,
-                timestamp=ts
+                timestamp=ts,
+                live=False
             )
             recorded_crossings.extend(crs)
             recorded_anomalies.extend(anm)
@@ -676,20 +715,11 @@ class BoundaryManager:
         
         clip_status_map = {}
         if self.clip_manager is not None and self.event_hub is not None:
-            events = self.event_hub.list_events(camera_id=cam_id, limit=500)
-            for ev in events:
-                if ev.clip_status == "PENDING":
-                    clip_filename = f"event_{ev.id}.mp4"
-                    clip_out_path = os.path.join(self.clip_manager.output_dir, clip_filename)
-                    ok, generated_path = self.clip_manager.extract_offline_clip(
-                        frames_with_timestamps=captured_frames,
-                        event_time=ev.timestamp,
-                        output_path=clip_out_path,
-                        event_id=ev.id,
-                        fps=fps
-                    )
-                    self.event_hub.update_clip_status(ev.id, generated_path if ok else None, success=ok)
-                    clip_status_map[ev.id] = "READY" if ok else "FAILED"
+            clips = self.clip_manager.extract_clips_from_video(
+                video_path, self._deferred_clips.pop(cam_id, []), fps)
+            for event_id, (ok, path) in clips.items():
+                self.event_hub.update_clip_status(event_id, path if ok else None, success=ok)
+                clip_status_map[event_id] = "READY" if ok else "FAILED"
                     
         line_crossings = [c for c in recorded_crossings if c.direction in ("INTRUDING", "RETREATING", "BORDER_TOUCH")]
         intruding_count = sum(1 for c in line_crossings if c.direction == "INTRUDING")
@@ -704,7 +734,7 @@ class BoundaryManager:
         for a in recorded_anomalies:
             anomalies_by_type[a.event_type] = anomalies_by_type.get(a.event_type, 0) + 1
             
-        duration = (captured_frames[-1][0] - captured_frames[0][0]) if len(captured_frames) > 1 else 0.0
+        duration = (frame_idx - 1) / fps if frame_idx > 1 else 0.0
 
         crossing_payload = []
         for c in line_crossings:

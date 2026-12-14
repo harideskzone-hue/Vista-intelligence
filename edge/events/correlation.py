@@ -96,7 +96,7 @@ class CorrelationEngine:
                 )
 
     def _evaluate_watchlist_boundary(self, current_event: SystemEvent, buffer: deque):
-        if current_event.event_type not in ("ANPR_MATCH", "FACE_MATCH", "BOUNDARY_CROSSED", "ANOMALY", "PERSON_CROSSED"):
+        if current_event.event_type not in ("ANPR_MATCH", "FACE_MATCH", "BOUNDARY_CROSSED", "ANOMALY", "PERSON_CROSSED", "CROSSING"):
             return
             
         now = current_event.timestamp
@@ -109,7 +109,7 @@ class CorrelationEngine:
                 
             types = {current_event.event_type, historical_event.event_type}
             match_types = {"ANPR_MATCH", "FACE_MATCH"}
-            boundary_types = {"BOUNDARY_CROSSED", "ANOMALY", "PERSON_CROSSED"}
+            boundary_types = {"BOUNDARY_CROSSED", "ANOMALY", "PERSON_CROSSED", "CROSSING"}  # BoundaryManager logs "CROSSING"
             
             if types & match_types and types & boundary_types:
                 key = tuple(sorted([current_event.id, historical_event.id]))

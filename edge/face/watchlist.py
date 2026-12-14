@@ -68,9 +68,10 @@ class Watchlist:
         if self.index.ntotal != len(self.faiss_to_emb):
             raise WatchlistIntegrityError(f"FAISS count ({self.index.ntotal}) != mapping count ({len(self.faiss_to_emb)})")
             
+        persons = {p.person_id: p for p in self.identity_manager.get_all_persons()}
         active_db_embeddings = []
         for emb in db_embeddings:
-            person = self.identity_manager.get_person(emb.person_id)
+            person = persons.get(emb.person_id)
             if not person:
                 raise WatchlistIntegrityError(f"DB Embedding {emb.embedding_id} points to missing Person {emb.person_id}.")
             if person.status == 'ACTIVE':
@@ -100,8 +101,9 @@ class Watchlist:
         if db_embeddings:
             vectors = []
             idx_counter = 0
+            persons = {p.person_id: p for p in self.identity_manager.get_all_persons()}
             for emb in db_embeddings:
-                person = self.identity_manager.get_person(emb.person_id)
+                person = persons.get(emb.person_id)
                 if not person:
                     raise WatchlistIntegrityError(f"Cannot build index: Person {emb.person_id} missing from DB.")
                 

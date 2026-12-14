@@ -351,6 +351,19 @@ class IdentityManager:
             
         return emb
 
+    def prune_embeddings(self, person_id: str, source: str, keep: int) -> int:
+        """Keep only the newest `keep` embeddings of one source. Returns number removed."""
+        with self._get_conn() as conn:
+            cur = conn.execute('''
+                DELETE FROM face_embeddings WHERE embedding_id IN (
+                    SELECT embedding_id FROM face_embeddings
+                    WHERE person_id = ? AND source = ?
+                    ORDER BY created_at DESC LIMIT -1 OFFSET ?
+                )
+            ''', (person_id, source, keep))
+            conn.commit()
+            return cur.rowcount
+
     def get_all_embeddings(self) -> list[FaceEmbedding]:
         """Retrieve all embeddings (for building the FAISS index)."""
         embeddings = []
@@ -405,9 +418,10 @@ class IdentityManager:
         
         deleted_count = 0
         with self._get_conn() as conn:
-            # Find evidence images older than cutoff (source != 'ENROLLMENT')
+            # Find evidence images older than cutoff. Reference photos
+            # (ENROLLMENT, ENROLLMENT_BULK, ENROLLMENT_ADD) are never expired.
             rows = conn.execute(
-                "SELECT image_id, path FROM face_images WHERE source != 'ENROLLMENT' AND timestamp < ?",
+                "SELECT image_id, path FROM face_images WHERE source NOT LIKE 'ENROLLMENT%' AND timestamp < ?",
                 (cutoff,)
             ).fetchall()
             

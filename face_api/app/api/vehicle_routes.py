@@ -1,6 +1,7 @@
 import os
 import shutil
-from fastapi import APIRouter, File, UploadFile, BackgroundTasks, HTTPException, Query
+import tempfile
+from fastapi import APIRouter, File, Form, UploadFile, BackgroundTasks, HTTPException, Query
 from typing import List, Dict, Any
 
 from edge.vehicle.manager import get_vehicle_manager
@@ -13,24 +14,32 @@ vehicle_router = APIRouter(prefix="/api/vehicle", tags=["Vehicle Intelligence"])
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+
+def _upload_path(filename: str) -> str:
+    """Server-generated name, so a client filename can't escape UPLOAD_DIR or collide."""
+    ext = os.path.splitext(filename)[1].lower()
+    fd, path = tempfile.mkstemp(suffix=ext, prefix="upload_", dir=UPLOAD_DIR)
+    os.close(fd)
+    return path
+
 @vehicle_router.post("/test-video", response_model=VehicleTestResponse)
-async def test_video(
+def test_video(  # sync: heavy processing runs in the threadpool, not on the event loop
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    camera_id: str = Query("CAM_TEST"),
+    camera_id: str = Query(None),
+    camera_id_form: List[str] = Form(None, alias="camera_id"),  # the web page posts it here
     fps_override: float = Query(None)
 ):
     if not file.filename.lower().endswith(('.mp4', '.avi', '.mov')):
         raise HTTPException(status_code=400, detail="Unsupported file format")
 
-    file_path = os.path.join(UPLOAD_DIR, file.filename)
+    camera_id = camera_id or (camera_id_form[0] if camera_id_form else None) or "CAM_TEST"
+    file_path = _upload_path(file.filename)
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
     try:
         manager = get_vehicle_manager()
-        # This is synchronous and could block the event loop, 
-        # but is fine for the testing endpoints as per previous boundary implementation.
         response = manager.process_uploaded_video(file_path, camera_id=camera_id, fps_override=fps_override)
         return response
     finally:
@@ -48,13 +57,15 @@ import json
 async def test_video_stream(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    camera_id: str = Query("CAM_TEST"),
+    camera_id: str = Query(None),
+    camera_id_form: List[str] = Form(None, alias="camera_id"),  # the web page posts it here
     fps_override: float = Query(None)
 ):
     if not file.filename.lower().endswith(('.mp4', '.avi', '.mov')):
         raise HTTPException(status_code=400, detail="Unsupported file format")
 
-    file_path = os.path.join(UPLOAD_DIR, file.filename)
+    camera_id = camera_id or (camera_id_form[0] if camera_id_form else None) or "CAM_TEST"
+    file_path = _upload_path(file.filename)
     with open(file_path, "wb") as buffer:
         import shutil
         shutil.copyfileobj(file.file, buffer)
@@ -128,14 +139,3 @@ async def get_camera_status(camera_id: str):
             "metrics": adapter.pipeline.metrics.dict() if hasattr(adapter.pipeline.metrics, "dict") else adapter.pipeline.metrics.model_dump()
         }
     return {"camera_id": camera_id, "status": "inactive"}
-
-@vehicle_router.get("/watchlist")
-async def get_watchlist():
-    manager = get_vehicle_manager()
-    return manager.get_watchlist()
-
-@vehicle_router.post("/watchlist")
-async def add_to_watchlist(entry: VehicleWatchlistEntry):
-    manager = get_vehicle_manager()
-    manager.add_to_watchlist(entry)
-    return {"status": "success", "plate": entry.plate_text}

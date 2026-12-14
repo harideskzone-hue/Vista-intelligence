@@ -72,7 +72,7 @@ async def stream_event_clip(event_id: str):
     allowed_dir = os.path.abspath(hub.clip_manager.output_dir)
 
     # Path traversal defense: ensure file is strictly inside the designated clips directory
-    if not clip_path.startswith(allowed_dir):
+    if os.path.commonpath([clip_path, allowed_dir]) != allowed_dir:
         log.error(f"Security Alert: Path traversal attempt blocked for event {event_id}: {clip_path}")
         raise HTTPException(status_code=403, detail="Forbidden file access")
 

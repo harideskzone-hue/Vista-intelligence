@@ -130,6 +130,9 @@ Vista-intelligence/
 | `http://localhost:5001/preview` | Live Preview | Multi-camera live view |
 | `http://localhost:5001/wanted` | Watchlist | Wanted persons management |
 
+> **Dashboard login is off by default.** Set `VISTA_AUTH_ENABLED=true` before starting to require a password (do this whenever the server is reachable by others).
+> Auto-reload is also off by default; set `VISTA_DEBUG=true` while developing.
+
 ---
 
 ## 🚧 Border Detection Module

@@ -38,6 +38,7 @@
             },
         }
     </script>
+    <script src="/static/js/vista-escape.js"></script>
 </head>
 
 <body
@@ -259,8 +260,8 @@
                 <div class="absolute left-0 top-0 bottom-0 w-1 bg-green-500"></div>
                 ${imgHtml}
                 <div class="flex-1 min-w-0">
-                    <p class="text-sm font-bold text-text-primary dark:text-white truncate">${name} is here!</p>
-                    <p class="text-[11px] text-text-secondary mt-1 truncate font-mono">${event.camera_id}</p>
+                    <p class="text-sm font-bold text-text-primary dark:text-white truncate">${esc(name)} is here!</p>
+                    <p class="text-[11px] text-text-secondary mt-1 truncate font-mono">${esc(event.camera_id)}</p>
                     <p class="text-[10px] text-text-tertiary mt-0.5">${timeStr}</p>
                 </div>
                 <button class="absolute top-2 right-2 text-gray-400 hover:text-gray-600 dark:hover:text-white transition-colors" onclick="this.closest('.toast-enter').remove()">
@@ -319,11 +320,11 @@
                         return `
                             <tr>
                                 <td class="py-3 pr-4 whitespace-nowrap text-text-secondary">${timeStr}</td>
-                                <td class="py-3 pr-4 whitespace-nowrap text-text-primary font-mono text-xs">${ev.camera_id}</td>
-                                <td class="py-3 pr-4 whitespace-nowrap ${statusColor}">${ev.match_status || '—'}</td>
-                                <td class="py-3 pr-4 whitespace-nowrap font-medium">${ev.matched_identity_name || ev.matched_identity_id || '—'}</td>
+                                <td class="py-3 pr-4 whitespace-nowrap text-text-primary font-mono text-xs">${esc(ev.camera_id)}</td>
+                                <td class="py-3 pr-4 whitespace-nowrap ${statusColor}">${esc(ev.match_status || '—')}</td>
+                                <td class="py-3 pr-4 whitespace-nowrap font-medium">${esc(ev.matched_identity_name || ev.matched_identity_id || '—')}</td>
                                 <td class="py-3 pr-4 whitespace-nowrap text-text-secondary font-mono text-xs">${distStr}</td>
-                                <td class="py-3 pr-4 whitespace-nowrap text-text-secondary text-xs">${ev.action || '—'}</td>
+                                <td class="py-3 pr-4 whitespace-nowrap text-text-secondary text-xs">${esc(ev.action || '—')}</td>
                                 <td class="py-3 whitespace-nowrap">${imgHtml}</td>
                             </tr>
                         `;
@@ -448,17 +449,17 @@
                             <div class="bg-white dark:bg-dark-card rounded-2xl p-4 shadow-sm border border-gray-100 dark:border-white/5 flex flex-col gap-4 overflow-hidden relative group">
                                 <div class="flex justify-between items-start">
                                     <div class="truncate pr-4">
-                                        <h3 class="font-bold text-text-primary dark:text-white truncate" title="${cam.label || cam.id}">${cam.label || cam.id}</h3>
-                                        <p class="text-xs text-text-tertiary mt-0.5 font-mono truncate" title="${cam.id}">${cam.id}</p>
+                                        <h3 class="font-bold text-text-primary dark:text-white truncate" title="${esc(cam.label || cam.id)}">${esc(cam.label || cam.id)}</h3>
+                                        <p class="text-xs text-text-tertiary mt-0.5 font-mono truncate" title="${esc(cam.id)}">${esc(cam.id)}</p>
                                     </div>
                                     <div class="flex items-center gap-1.5 px-2 py-1 rounded-full bg-green-50 dark:bg-green-500/10 border border-green-200/50 dark:border-green-500/20 shrink-0">
                                         <div class="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></div>
                                         <span class="text-[10px] font-bold text-green-700 dark:text-green-400 tracking-wide uppercase">Live</span>
                                     </div>
                                 </div>
-                                <div class="w-full aspect-video bg-black rounded-xl overflow-hidden relative shadow-inner cursor-pointer" onclick="expandCamera('${cam.id}', '${cam.label || cam.id}')">
-                                    <img src="/api/stream/${cam.id}" class="w-full h-full object-contain" 
-                                         onerror="const el=this; setTimeout(() => { el.src = '/api/stream/${cam.id}?t=' + Date.now(); }, 2500);">
+                                <div class="w-full aspect-video bg-black rounded-xl overflow-hidden relative shadow-inner cursor-pointer" onclick="expandCamera('${jsArg(cam.id)}', '${jsArg(cam.label || cam.id)}')">
+                                    <img src="/api/stream/${esc(encodeURIComponent(cam.id))}" class="w-full h-full object-contain" 
+                                         onerror="const el=this; setTimeout(() => { el.src = '/api/stream/${jsArg(encodeURIComponent(cam.id))}?t=' + Date.now(); }, 2500);">
                                 </div>
                             </div>
                         `).join('');

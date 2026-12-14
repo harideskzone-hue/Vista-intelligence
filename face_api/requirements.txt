@@ -20,6 +20,7 @@ scipy>=1.13.0
 # ── Border / Vehicle Detection (YOLO + ByteTrack) ────────────────────────────
 # Used by: edge/boundary/adapter.py, edge/vehicle/adapter.py, face_engine/live_scorer.py
 ultralytics>=8.3.0,<9.0
+lap>=0.5.12                   # required by ByteTrack (model.track)
 
 # ── Auth & Session ────────────────────────────────────────────────────────────
 itsdangerous>=2.1.0

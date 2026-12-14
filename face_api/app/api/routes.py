@@ -6,12 +6,14 @@ Refactored to use FaceService.
 from typing import List, Optional
 from fastapi import APIRouter, UploadFile, Form, HTTPException, Body, Query, Request  # type: ignore
 from fastapi.responses import JSONResponse, Response  # type: ignore
+from fastapi.concurrency import run_in_threadpool  # type: ignore
 from pydantic import BaseModel  # type: ignore
-import os, json, uuid, tempfile, time, threading
+import os, json, uuid, tempfile, time, threading, logging
 
 from app.services.face_service import FaceService  # type: ignore
 
 api = APIRouter(prefix="/api")
+log = logging.getLogger("routes")
 face_service = FaceService()
 
 # ── Shared cameras.json path ───────────────────────────────────────────────────
@@ -69,7 +71,7 @@ class SearchRequest(BaseModel):
 # Endpoints
 
 @api.get('/health')
-async def health():
+def health():
     """Health check endpoint."""
     return face_service.get_health_stats()
 
@@ -82,7 +84,12 @@ async def system_cleanup(request: Request):
     except Exception:
         body = {}
     retention_days = body.get('retention_days', None) if isinstance(body, dict) else None
-    result = face_service.run_storage_cleanup(retention_days)
+    if retention_days is not None:
+        # A negative or non-numeric value would delete everything or crash
+        if not isinstance(retention_days, int) or isinstance(retention_days, bool) or retention_days < 0:
+            return JSONResponse({'success': False, 'error': 'retention_days must be a non-negative integer'},
+                                status_code=400)
+    result = await run_in_threadpool(face_service.run_storage_cleanup, retention_days)
     if result.get('success'):
         return JSONResponse(result)
     else:
@@ -129,7 +136,7 @@ async def camera_stop():
     return JSONResponse(_set_camera_state(False))
 
 @api.post('/search')
-async def search_post(request: SearchRequest):
+def search_post(request: SearchRequest):
     """
     Search by face image (POST).
     """
@@ -147,7 +154,7 @@ async def search_post(request: SearchRequest):
     return JSONResponse(result, status_code=status_code)
 
 @api.get('/search')
-async def search_get(
+def search_get(
     id: Optional[str] = Query(None),
     name: Optional[str] = Query(None)
 ):
@@ -189,7 +196,8 @@ async def enroll_person(request: Request):
             return JSONResponse({'success': False, 'error': 'No image provided'}, status_code=400)
             
         # We use enroll_person_bulk for both single and multiple
-        result = face_service.enroll_person_bulk(name, role, images_data, classification=classification)
+        result = await run_in_threadpool(face_service.enroll_person_bulk, name, role, images_data,
+                                         classification=classification)
         
         status_code = 200 if result['success'] else 400
         return JSONResponse(result, status_code=status_code)
@@ -206,6 +214,12 @@ import base64
 _live_events = collections.deque(maxlen=50)
 _unknown_throttles = {}
 _person_alert_throttles = {}  # (camera_id, person_id) -> last_alert_time
+
+def _prune_throttle(throttle: dict, now: float, max_age: float, limit: int = 1000) -> None:
+    """Track ids never repeat, so expired entries must be dropped."""
+    if len(throttle) > limit:
+        for key in [k for k, t in throttle.items() if now - t > max_age]:
+            del throttle[key]
 
 @api.post('/recognize_live')
 async def recognize_live(request: Request):
@@ -225,7 +239,8 @@ async def recognize_live(request: Request):
         else:
             return JSONResponse({'success': False, 'error': 'No image provided'}, status_code=400)
             
-        result = face_service.recognize_live_frame(img_data, camera_id, track_id, enhancement_mode=enhancement_mode)
+        result = await run_in_threadpool(face_service.recognize_live_frame, img_data, camera_id, track_id,
+                                         enhancement_mode=enhancement_mode)
         
         # Log event for dashboard
         if result.get('success'):
@@ -236,6 +251,8 @@ async def recognize_live(request: Request):
             should_log = False
             img_b64 = None
             now = time.time()
+            _prune_throttle(_unknown_throttles, now, 30)
+            _prune_throttle(_person_alert_throttles, now, 15)
             
             if status == 'MATCH' and person_id and result.get('temporal_state') in ('CONFIRMED', 'LOCKED'):
                 alert_key = (camera_id, person_id)
@@ -250,11 +267,9 @@ async def recognize_live(request: Request):
                     should_log = True
                     _person_alert_throttles[alert_key] = now
                     # Try to fetch the best frame for this person since we are alerting but didn't save this frame
-                    p_info = face_service.get_person_by_id_or_name(person_id)
-                    if p_info.get('success') and p_info['person'].get('representative_image_id'):
-                        best_bytes = face_service.get_image_bytes(p_info['person']['representative_image_id'])
-                        if best_bytes:
-                            img_b64 = base64.b64encode(best_bytes).decode('utf-8')
+                    p_info = face_service.get_person_by_id_or_name(person_id, None)
+                    if p_info.get('success') and p_info.get('images'):
+                        img_b64 = p_info['images'][0]['image']
                     
                     if not img_b64:
                         img_b64 = base64.b64encode(img_data).decode('utf-8') # Fallback to current
@@ -307,7 +322,8 @@ async def batch_add_images(request: BatchAddRequest):
     print(f"DEBUG: Batch processing {len(images)} images...")
     
     for i, img_data in enumerate(images):
-        result = face_service.process_and_add_image(img_data.img, img_data.score, img_data.cropped)
+        result = await run_in_threadpool(face_service.process_and_add_image,
+                                         img_data.img, img_data.score, img_data.cropped)
         result['index'] = i
         
         if result['success']:
@@ -315,7 +331,7 @@ async def batch_add_images(request: BatchAddRequest):
             # If name provided, try to assign it. This logic is slightly coupled 
             # but fits 'process_and_add' extension or calling assign_name separately.
             if name and result.get('person_id'):
-                face_service.assign_name(result['person_id'], name)
+                await run_in_threadpool(face_service.assign_name, result['person_id'], name)
                 result['name_assigned'] = name
             success_count = success_count + 1  # type: ignore
         else:
@@ -333,7 +349,7 @@ async def batch_add_images(request: BatchAddRequest):
     }
 
 @api.delete('/reset')
-async def reset_database():
+def reset_database():
     """Clear all data from the database."""
     # This involves multiple services (storage, vector_db). 
     # For now, it's safer to keep this special administrative action here 
@@ -344,12 +360,7 @@ async def reset_database():
     # Implementation detail: I'll use the service deps pattern or imports. 
     # To follow Clean Code: add reset to service.
     try:
-        from app.core.storage import get_storage  # type: ignore
-        from app.core.vector_db import get_vector_db  # type: ignore
-        storage = get_storage()
-        vector_db = get_vector_db()
-        storage.reset()
-        vector_db.reset()
+        face_service.reset_all()
         
         return {
             'success': True,
@@ -380,7 +391,7 @@ async def assign_name(request: Request):
     if not final_pid or not final_name:
         return JSONResponse({'success': False, 'error': 'person_id and name required'}, status_code=400)
     
-    result = face_service.assign_name(final_pid, final_name)
+    result = await run_in_threadpool(face_service.assign_name, final_pid, final_name)
     status_code = 200 if result['success'] else 400
     if result.get('error') == 'Person not found':
         status_code = 404
@@ -388,18 +399,18 @@ async def assign_name(request: Request):
     return JSONResponse(result, status_code=status_code)
 
 @api.get('/topn')
-async def get_top_images():
+def get_top_images():
     """Get top 3 images globally by score."""
     return face_service.get_top_images(n=3)
 
 @api.get('/recent')
-async def get_recent_images(n: int = Query(12)):
+def get_recent_images(n: int = Query(12)):
     """Get N most recent images globally."""
     # We add a new method to FaceService for this
     return face_service.get_recent_images(n=n)
 
 @api.get('/person/{person_id}')
-async def get_person(person_id: str):
+def get_person(person_id: str):
     """Get person info by ID."""
     result = face_service.get_person_by_id_or_name(pid=person_id, name=None)
     
@@ -413,7 +424,7 @@ async def get_person(person_id: str):
 
 
 @api.get('/persons')
-async def get_all_persons(classification: Optional[str] = Query(None)):
+def get_all_persons(classification: Optional[str] = Query(None)):
     result = face_service.get_all_persons_edge()
     if not result['success']:
         return JSONResponse(result, status_code=500)
@@ -449,7 +460,7 @@ async def add_reference_images(person_id: str, request: Request):
         if not images_data:
             return JSONResponse({'success': False, 'error': 'No image provided'}, status_code=400)
             
-        result = face_service.add_reference_images_to_person(person_id, images_data)
+        result = await run_in_threadpool(face_service.add_reference_images_to_person, person_id, images_data)
         status_code = 200 if result['success'] else 400
         return JSONResponse(result, status_code=status_code)
     except Exception as e:
@@ -458,7 +469,7 @@ async def add_reference_images(person_id: str, request: Request):
         return JSONResponse({'success': False, 'error': str(e)}, status_code=400)
 
 @api.put('/persons/{person_id}')
-async def update_person(person_id: str, update: PersonUpdate):
+def update_person(person_id: str, update: PersonUpdate):
     updates = {k: v for k, v in update.dict(exclude_unset=True).items()}
     result = face_service.update_person_edge(person_id, updates)
     status_code = 200 if result['success'] else 400
@@ -466,21 +477,21 @@ async def update_person(person_id: str, update: PersonUpdate):
 
 @api.delete('/persons/{person_id}')
 
-async def delete_person(person_id: str):
+def delete_person(person_id: str):
     """Delete a person and all their images."""
     result = face_service.delete_person(person_id)
     status_code = 200 if result['success'] else 404
     return JSONResponse(result, status_code=status_code)
 
 @api.delete('/image/{image_id}')
-async def delete_image(image_id: str):
+def delete_image(image_id: str):
     """Delete a reference image and its associated embedding."""
     result = face_service.delete_reference_image(image_id)
     status_code = 200 if result['success'] else 400
     return JSONResponse(result, status_code=status_code)
 
 @api.get('/image/{image_id}')
-async def get_image(image_id: str):
+def get_image(image_id: str):
     """Serve an image file by ID (raw JPEG bytes)."""
     image_bytes = face_service.get_image_bytes(image_id)
     
@@ -593,9 +604,9 @@ def _validate_source(source: str) -> tuple[bool, str]:
 import re
 
 def _mask_source(source: str) -> str:
-    # Match rtsp://username:password@IP...
-    # Replace username:password@ with ***:***@
-    return re.sub(r'rtsp://[^:]+:[^@]+@', 'rtsp://***:***@', source)
+    # Hide user:password@ in any stream URL. Greedy up to the last '@' before the
+    # path, so passwords that themselves contain '@' are fully masked.
+    return re.sub(r'^((?:rtsps?|rtmps?|https?|wss?)://)[^/]*@', r'\1***:***@', source, flags=re.I)
 
 @api.get('/cameras')
 async def list_cameras():
@@ -615,7 +626,7 @@ async def add_camera(entry: CameraEntry):
                              'error': f'Maximum of {MAX_CAMERAS} cameras supported'},
                             status_code=400)
 
-    ok, err = _validate_source(entry.source)
+    ok, err = await run_in_threadpool(_validate_source, entry.source)
     if not ok:
         return JSONResponse(
             {'success': False, 'error': f'Source validation failed: {err}', 'source': entry.source},
@@ -644,10 +655,11 @@ async def update_camera(cam_id: str, update: CameraUpdate):
         return JSONResponse({'success': False, 'error': 'Camera not found'}, status_code=404)
 
     src = update.source
-    if src is not None and src != cam['source']:
+    # A client echoing the masked URL back must not overwrite the real credentials
+    if src is not None and src != cam['source'] and src != _mask_source(str(cam['source'])):
         # Help Pyre2 infer that src is strictly str here
         src_str: str = str(src)
-        ok, err = _validate_source(src_str)
+        ok, err = await run_in_threadpool(_validate_source, src_str)
         if not ok:
             return JSONResponse(
                 {'success': False, 'error': f'Source validation failed: {err}'},
@@ -684,7 +696,7 @@ async def test_camera(entry: CameraEntry):
     Test whether a camera source is reachable.
     Does NOT save the camera — purely a connectivity check.
     """
-    ok, err = _validate_source(entry.source)
+    ok, err = await run_in_threadpool(_validate_source, entry.source)
     if ok:
         return JSONResponse({'success': True, 'source': entry.source,
                              'message': 'Camera is reachable and streaming'})

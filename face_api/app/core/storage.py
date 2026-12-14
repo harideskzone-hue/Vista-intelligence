@@ -10,6 +10,7 @@ import io
 from datetime import datetime
 from contextlib import contextmanager
 
+import threading
 import numpy as np
 from PIL import Image
 
@@ -141,6 +142,9 @@ class Storage:
             if 'score' not in img_columns:
                 conn.execute("ALTER TABLE images ADD COLUMN score REAL DEFAULT 0.0")
             
+            if 'source' not in img_columns:
+                conn.execute("ALTER TABLE images ADD COLUMN source TEXT")
+
             # Create unique index for name (enforces uniqueness)
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_person_name ON persons(name)")
     
@@ -344,11 +348,32 @@ class Storage:
                 return row['image_path']
         return None
     
+    def set_image_source(self, image_id: str, source: str) -> None:
+        with self._get_connection() as conn:
+            conn.execute("UPDATE images SET source = ? WHERE id = ?", (source, image_id))
+
+    def cleanup_live_evidence(self, days: int) -> int:
+        """Delete live-recognition images older than N days. Other images are never touched."""
+        from datetime import timedelta
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, person_id, image_path FROM images WHERE source = 'live_evidence' AND created_at < ?",
+                (cutoff,)
+            ).fetchall()
+            for row in rows:
+                if row['image_path'] and os.path.exists(row['image_path']):
+                    os.remove(row['image_path'])
+                conn.execute("DELETE FROM images WHERE id = ?", (row['id'],))
+                conn.execute("UPDATE persons SET image_count = MAX(image_count - 1, 0) WHERE id = ?",
+                             (row['person_id'],))
+        return len(rows)
+
     def delete_person(self, person_id: str) -> bool:
         """Delete a person and all their images."""
+        # Images can exist without a persons row (bulk enrollment saves them that
+        # way), so don't bail out before removing them.
         person = self.get_person(person_id)
-        if not person:
-            return False
         
         # Get all image paths first
         images = self.get_all_images(person_id)
@@ -368,7 +393,7 @@ class Storage:
             conn.execute("DELETE FROM images WHERE person_id = ?", (person_id,))
             conn.execute("DELETE FROM persons WHERE id = ?", (person_id,))
         
-        return True
+        return bool(person or images)
     
     def get_all_persons(self) -> list[dict]:
         """Get all persons in the database."""
@@ -489,7 +514,8 @@ class Storage:
             
             for row in rows:
                 rec_id = row['id']
-                file_path = row['file_path']
+                # Rows store a bare filename relative to recordings_dir
+                file_path = os.path.join(self.recordings_dir, row['file_path']) if row['file_path'] else None
                 
                 conn.execute("DELETE FROM recordings WHERE id = ?", (rec_id,))
                 if file_path and os.path.exists(file_path):
@@ -617,13 +643,16 @@ class Storage:
 
     # ── Idempotency ───────────────────────────────────────────────────────────
 
-    def check_idempotency(self, idempotency_key: str) -> dict | None:
+    def check_idempotency(self, idempotency_key: str, api_key_id: str) -> dict | None:
         """Return the stored result JSON if this key was already processed."""
         import json
         with self._get_connection() as conn:
+            # Scoped to the caller: one integration must never see another's result.
+            # The unscoped form covers rows written by earlier versions.
             row = conn.execute(
-                "SELECT result_json FROM idempotency_keys WHERE idempotency_key = ?",
-                (idempotency_key,)
+                "SELECT result_json FROM idempotency_keys "
+                "WHERE idempotency_key IN (?, ?) AND api_key_id = ?",
+                (f"{api_key_id}:{idempotency_key}", idempotency_key, api_key_id)
             ).fetchone()
             if row:
                 return json.loads(row["result_json"])
@@ -636,10 +665,24 @@ class Storage:
         with self._get_connection() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO idempotency_keys (idempotency_key, api_key_id, result_json, created_at) VALUES (?,?,?,?)",
-                (idempotency_key, api_key_id, json.dumps(result), now)
+                (f"{api_key_id}:{idempotency_key}", api_key_id, json.dumps(result), now)
             )
 
     # ── Person with source provenance ─────────────────────────────────────────
+
+    def ensure_person(self, person_id: str, name: str, classification: str = 'normal'):
+        """Create the provenance row for a person enrolled via IdentityManager, if missing."""
+        now = datetime.now().isoformat()
+        with self._get_connection() as conn:
+            if conn.execute("SELECT 1 FROM persons WHERE id = ?", (person_id,)).fetchone():
+                return
+            # persons.name is UNIQUE; disambiguate repeat uploads of the same name
+            if conn.execute("SELECT 1 FROM persons WHERE name = ?", (name,)).fetchone():
+                name = f"{name} ({person_id})"
+            conn.execute("""
+                INSERT INTO persons (id, name, classification, image_count, created_at, updated_at)
+                VALUES (?, ?, ?, (SELECT COUNT(*) FROM images WHERE person_id = ?), ?, ?)
+            """, (person_id, name, classification, person_id, now, now))
 
     def update_person_source(
         self, person_id: str, source_type: str, source_state: str = None,
@@ -670,9 +713,13 @@ class Storage:
 _storage: Storage | None = None
 
 
+_create_lock = threading.Lock()
+
+
 def get_storage() -> Storage:
     """Get or create the global Storage instance."""
     global _storage
-    if _storage is None:
-        _storage = Storage()
+    with _create_lock:  # callers run in worker threads
+        if _storage is None:
+            _storage = Storage()
     return _storage

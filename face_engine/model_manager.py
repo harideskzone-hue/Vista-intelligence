@@ -186,7 +186,9 @@ def warmup_models() -> Dict[str, Any]:
     try:
         t0 = time.time()
         import insightface  # type: ignore
-        _app = insightface.app.FaceAnalysis(name="buffalo_sc", providers=["CPUExecutionProvider"])
+        _app = insightface.app.FaceAnalysis(
+            name="buffalo_sc", root=os.path.dirname(os.path.abspath(__file__)),  # same files the API uses
+            providers=["CPUExecutionProvider"])
         _app.prepare(ctx_id=0, det_size=(640, 640))
         results["insightface"] = {"loaded": True, "time_s": round(time.time() - t0, 2)}  # type: ignore
         log.info("InsightFace warmup: %.2fs", results["insightface"]["time_s"])

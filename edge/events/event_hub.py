@@ -143,7 +143,8 @@ class EventHub:
         generate_clip: bool = True,
         pre_seconds: Optional[float] = None,
         post_seconds: Optional[float] = None,
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        defer_clip: bool = False
     ) -> SystemEvent:
         """
         Logs an event immediately to SQLite and live subscriber buffer.
@@ -161,7 +162,9 @@ class EventHub:
 
         if generate_clip and self.clip_manager is not None:
             clip_status = "PENDING"
+        if clip_status == "PENDING" and not defer_clip:
             # Trigger asynchronous clip collection & compilation
+            # (defer_clip: the caller cuts the clip itself, e.g. from an uploaded file)
             self.clip_manager.trigger_clip(
                 camera_id=camera_id,
                 event_id=event_id,

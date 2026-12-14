@@ -14,7 +14,9 @@ New in this version
 * /api/health stays public so dev_start.sh can poll it
 """
 
+import asyncio
 import os
+import secrets
 import sys
 from edge.events.correlation import get_correlation_engine
 import logging
@@ -67,8 +69,11 @@ if not os.path.exists(_SECRET_FILE):
 with open(_SECRET_FILE) as _f:
     SESSION_SECRET = _f.read().strip()
 
+# Dashboard login is off by default; set VISTA_AUTH_ENABLED=true to enforce it.
+AUTH_ENABLED = os.environ.get("VISTA_AUTH_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+
 # ── Helper: public routes that skip auth ──────────────────────────────────────
-PUBLIC_PATHS = {"/login", "/auth/login", "/auth/setup", "/api/health", "/api/debug/last_upload", "/favicon.ico"}
+PUBLIC_PATHS = {"/login", "/auth/login", "/auth/setup", "/api/health", "/favicon.ico"}
 
 def _is_public(path: str) -> bool:
     # State Gov API uses X-API-Key auth — exempt from session cookie requirement
@@ -102,10 +107,11 @@ def create_app() -> FastAPI:
             return await call_next(request)
 
         # Allow internal scripts (e.g. db_uploader.py) to bypass auth using the secret
-        if request.headers.get("x-internal-token") == SESSION_SECRET:
+        token = request.headers.get("x-internal-token", "")
+        if secrets.compare_digest(token.encode(), SESSION_SECRET.encode()):
             return await call_next(request)
 
-        if False and not is_session_valid(request.session):
+        if AUTH_ENABLED and not is_session_valid(request.session):
             if path.startswith("/api/"):
                 return JSONResponse(
                     {"error": "Authentication required", "code": 401},
@@ -167,7 +173,8 @@ def create_app() -> FastAPI:
 
     @app.get("/camera")
     async def serve_camera(request: Request):
-        return templates.TemplateResponse(request=request, name="camera.html", context={"request": request}, headers=NO_CACHE)
+        # There is no camera.html; live camera viewing is the preview page
+        return RedirectResponse("/preview", status_code=303)
 
     @app.get("/preview")
     async def serve_preview(request: Request):
@@ -275,7 +282,7 @@ def create_app() -> FastAPI:
             )
 
     @app.get("/api/video_buffer/{cam_id}")
-    async def get_video_buffer(cam_id: str, request: Request, offset: float = 0.0):
+    def get_video_buffer(cam_id: str, request: Request, offset: float = 0.0):  # sync: runs in threadpool
         import requests
         try:
             res = requests.get(f"http://127.0.0.1:5002/video_buffer/{cam_id}?offset={offset}", timeout=2.0)
@@ -333,7 +340,7 @@ def create_app() -> FastAPI:
         if not creds or not verify_password(password, creds.get("password_hash", "")):
             log.warning("Failed login attempt from %s", request.client)
             # Rate-limit hint (don't reveal what was wrong)
-            time.sleep(1)
+            await asyncio.sleep(1)
             return JSONResponse(
                 {"error": "Incorrect password. Please try again."}, status_code=401
             )
@@ -422,7 +429,7 @@ def create_app() -> FastAPI:
 app = create_app()
 
 if __name__ == "__main__":
-    print(f"\n🚀 Starting SIH26187 API (FastAPI, auth enabled)…")
+    print(f"\n🚀 Starting SIH26187 API (FastAPI, auth {'enabled' if AUTH_ENABLED else 'disabled'})…")
     print(f"📍 Running on http://{HOST}:{PORT}")
     print(f"📚 API docs at http://localhost:{PORT}/docs\n")
     uvicorn.run("run:app", host=HOST, port=PORT, reload=DEBUG)

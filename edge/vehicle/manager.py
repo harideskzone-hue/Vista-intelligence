@@ -1,4 +1,5 @@
 import os
+import re
 import cv2
 import time
 import uuid
@@ -8,6 +9,11 @@ from typing import Dict, List, Optional, Any
 from edge.vehicle.schemas import VehicleObservation, VehicleWatchlistEntry, VehicleTestResponse
 from edge.vehicle.adapter import VehicleIntelligenceAdapter
 from edge.events.event_hub import get_event_hub
+
+def _plate_key(plate_text: str) -> str:
+    """Compare plates ignoring case, spaces and punctuation ("ka 01-ab 1234")."""
+    return re.sub(r"[^A-Z0-9]", "", (plate_text or "").upper())
+
 
 class VehicleManager:
     def __init__(self):
@@ -29,11 +35,10 @@ class VehicleManager:
         return self._adapters[camera_id]
         
     def add_to_watchlist(self, entry: VehicleWatchlistEntry):
-        self._watchlist[entry.plate_text] = entry
+        self._watchlist[_plate_key(entry.plate_text)] = entry
         
     def remove_from_watchlist(self, plate_text: str):
-        if plate_text in self._watchlist:
-            del self._watchlist[plate_text]
+        self._watchlist.pop(_plate_key(plate_text), None)
             
     def get_watchlist(self) -> List[VehicleWatchlistEntry]:
         return list(self._watchlist.values())
@@ -77,10 +82,10 @@ class VehicleManager:
                     post_seconds=5.0
                 )
             
-            if obs.plate_text in self._watchlist:
+            if _plate_key(obs.plate_text) in self._watchlist:
                 if tid not in self._emitted_match[camera_id]:
                     self._emitted_match[camera_id].add(tid)
-                    entry = self._watchlist[obs.plate_text]
+                    entry = self._watchlist[_plate_key(obs.plate_text)]
                     severity = entry.severity if entry.severity in ("INFO", "WARNING", "CRITICAL") else "WARNING"
                     self.event_hub.log_event(
                         event_type="ANPR_MATCH",
@@ -100,6 +105,15 @@ class VehicleManager:
                         pre_seconds=5.0,
                         post_seconds=5.0
                     )
+
+    def _start_upload(self, camera_id: str) -> None:
+        """Fresh tracker and de-duplication state for each uploaded video."""
+        self._adapters[camera_id] = VehicleIntelligenceAdapter(camera_id=camera_id)
+        self._emitted_detection[camera_id] = set()
+        self._emitted_identification[camera_id] = set()
+        self._emitted_match[camera_id] = set()
+        if self.event_hub.clip_manager:
+            self.event_hub.clip_manager.flush(camera_id)
 
     def process_frame(self, camera_id: str, frame: np.ndarray, timestamp: float) -> List[VehicleObservation]:
         adapter = self.get_or_create_adapter(camera_id)
@@ -130,11 +144,7 @@ class VehicleManager:
         if fps_override:
             fps = fps_override
             
-        adapter = VehicleIntelligenceAdapter(camera_id=camera_id)
-        self._adapters[camera_id] = adapter
-        self._emitted_detection[camera_id] = set()
-        self._emitted_identification[camera_id] = set()
-        self._emitted_match[camera_id] = set()
+        self._start_upload(camera_id)
         
         all_obs = []
         frame_idx = 0
@@ -157,6 +167,9 @@ class VehicleManager:
                     
         finally:
             cap.release()
+            # Events near the end of the file would otherwise stay PENDING forever
+            if self.event_hub.clip_manager:
+                self.event_hub.clip_manager.flush(camera_id)
             
         time.sleep(1.0)
         
@@ -198,9 +211,7 @@ class VehicleManager:
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         if fps_override: fps = fps_override
         
-        adapter = self.get_or_create_adapter(camera_id)
-        if camera_id not in self._emitted_identification:
-            self._emitted_identification[camera_id] = set()
+        self._start_upload(camera_id)
             
         wall_start = time.time()
         start_time = time.time()
@@ -234,6 +245,9 @@ class VehicleManager:
                     
         finally:
             cap.release()
+            # Events near the end of the file would otherwise stay PENDING forever
+            if self.event_hub.clip_manager:
+                self.event_hub.clip_manager.flush(camera_id)
             
         time.sleep(1.0)
         

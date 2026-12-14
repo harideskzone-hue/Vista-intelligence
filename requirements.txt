@@ -20,6 +20,7 @@ scipy>=1.13.0
 # ── Border / Vehicle Detection (YOLO + ByteTrack) ────────────────────────────
 # Used by: edge/boundary/adapter.py, edge/vehicle/adapter.py, face_engine/live_scorer.py
 ultralytics>=8.3.0,<9.0
+lap>=0.5.12                   # required by ByteTrack (model.track)
 
 # ── Auth & Session ────────────────────────────────────────────────────────────
 itsdangerous>=2.1.0
@@ -40,7 +41,7 @@ tqdm>=4.66.0
 websockets>=12.0              # AsyncIO WebSocket (server side — receives relay frames)
 websocket-client>=1.7.0       # Sync WebSocket (camera_relay.py agent)
 ultralytics>=8.3.0,<9.0
-mediapipe==0.10.14
+mediapipe==0.10.15
 opencv-python-headless>=4.9.0
 numpy>=1.24.0,<2.3
 scipy>=1.13.0

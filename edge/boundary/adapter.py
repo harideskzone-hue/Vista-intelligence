@@ -102,7 +102,9 @@ class BoundaryTrackingAdapter:
         self._profile_locked = False
         if self.model is not None and hasattr(self.model, "predictor") and self.model.predictor is not None:
             if hasattr(self.model.predictor, "trackers"):
-                self.model.predictor.trackers = []
+                # Delete rather than empty the list: ultralytics 8.3 reuses an empty
+                # list with persist=True and then fails with IndexError.
+                del self.model.predictor.trackers
 
     def detect_and_track(
         self,

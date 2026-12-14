@@ -29,6 +29,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Request, HTTPException, Header, File, UploadFile, Form
 from fastapi.responses import JSONResponse
+from fastapi.concurrency import run_in_threadpool
 
 log = logging.getLogger("state_api")
 router = APIRouter(prefix="/api/v1", tags=["state_api"])
@@ -146,7 +147,7 @@ async def upload_wanted_person(
 
     # 2. Idempotency check
     if idempotency_key:
-        existing = storage.check_idempotency(idempotency_key)
+        existing = storage.check_idempotency(idempotency_key, key_id)
         if existing:
             log.info(f"[STATE API] Idempotent replay: {idempotency_key}")
             return JSONResponse(existing)
@@ -170,7 +171,8 @@ async def upload_wanted_person(
     try:
         from app.services.face_service import FaceService
         face_service = FaceService()
-        result = face_service.enroll_person_bulk(
+        result = await run_in_threadpool(
+            face_service.enroll_person_bulk,
             name=name.strip(),
             role="WANTED",
             images_data=[image_bytes],
@@ -189,6 +191,7 @@ async def upload_wanted_person(
     person_id = result["person_id"]
 
     # 5. Tag with source provenance (STATE_API + originating state + key)
+    storage.ensure_person(person_id, name.strip(), classification="wanted")
     storage.update_person_source(
         person_id=person_id,
         source_type="STATE_API",

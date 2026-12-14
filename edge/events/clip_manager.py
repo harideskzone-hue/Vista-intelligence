@@ -20,11 +20,28 @@ import time
 import uuid
 import logging
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Tuple, Optional, Callable
 import numpy as np
 
 log = logging.getLogger("event_clip_manager")
+
+
+_KEEP_RAW_BYTES = 256 * 1024  # frames this small are cheap to keep uncompressed
+
+
+def _encode_frame(frame: np.ndarray) -> np.ndarray:
+    """Copy of the frame for buffering, JPEG-compressed if it is large."""
+    if frame.nbytes <= _KEEP_RAW_BYTES:
+        return frame.copy()
+    return cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])[1]
+
+
+def _decode_frame(data: np.ndarray) -> np.ndarray:
+    if data.ndim == 3:
+        return data.copy()
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
 class TimeBoundedFrameBuffer:
@@ -35,7 +52,7 @@ class TimeBoundedFrameBuffer:
     def __init__(self, max_retention_seconds: float = 30.0, max_frames: int = 1500):
         self.max_retention_seconds = float(max_retention_seconds)
         self.max_frames = int(max_frames)
-        self._buffer: List[Tuple[float, np.ndarray]] = []
+        self._buffer: List[Tuple[float, np.ndarray]] = []  # (timestamp, JPEG bytes)
         self._lock = threading.Lock()
 
     def append(self, timestamp: float, frame: np.ndarray) -> None:
@@ -43,9 +60,10 @@ class TimeBoundedFrameBuffer:
         if frame is None or frame.size == 0:
             return
 
+        # Stored compressed: raw 1080p frames would take gigabytes per camera
+        encoded = _encode_frame(frame)
         with self._lock:
-            # Append copy to avoid in-place mutations from inference loops
-            self._buffer.append((timestamp, frame.copy()))
+            self._buffer.append((timestamp, encoded))
             
             # Prune by time first
             cutoff = timestamp - self.max_retention_seconds
@@ -66,13 +84,11 @@ class TimeBoundedFrameBuffer:
         Gracefully handles edge cases: if start_time is earlier than the earliest
         frame, returns all available frames up to end_time.
         """
+        return [(t, _decode_frame(f)) for t, f in self.get_encoded_slice(start_time, end_time)]
+
+    def get_encoded_slice(self, start_time: float, end_time: float) -> List[Tuple[float, np.ndarray]]:
         with self._lock:
-            if not self._buffer:
-                return []
-            return [
-                (t, f.copy()) for t, f in self._buffer
-                if start_time <= t <= end_time
-            ]
+            return [(t, f) for t, f in self._buffer if start_time <= t <= end_time]
 
     def clear(self) -> None:
         with self._lock:
@@ -110,10 +126,18 @@ class EventClipRequest:
         self.pre_seconds = pre_seconds
         self.post_seconds = post_seconds
         self.target_end_time = event_timestamp + post_seconds
-        self.pre_frames = pre_frames
-        self.post_frames: List[Tuple[float, np.ndarray]] = []
+        self.encoded_pre = pre_frames    # (timestamp, JPEG bytes)
+        self.encoded_post: List[Tuple[float, np.ndarray]] = []
         self.on_complete = on_complete
         self.completed = False
+
+    @property
+    def pre_frames(self) -> List[Tuple[float, np.ndarray]]:
+        return [(t, _decode_frame(f)) for t, f in self.encoded_pre]
+
+    @property
+    def post_frames(self) -> List[Tuple[float, np.ndarray]]:
+        return [(t, _decode_frame(f)) for t, f in self.encoded_post]
 
 
 class EventClipManager:
@@ -173,6 +197,7 @@ class EventClipManager:
         now = float(timestamp if timestamp is not None else time.time())
         buf = self._get_buffer(camera_id)
         buf.append(now, frame)
+        encoded = None
 
         # Check and collect post-event frames for active requests on THIS camera
         requests_to_compile: List[EventClipRequest] = []
@@ -180,12 +205,13 @@ class EventClipManager:
             active_list = self._active_requests.get(camera_id, [])
             remaining_list: List[EventClipRequest] = []
             for req in active_list:
+                encoded = _encode_frame(frame) if encoded is None else encoded
                 if now <= req.target_end_time:
-                    req.post_frames.append((now, frame.copy()))
+                    req.encoded_post.append((now, encoded))
                     remaining_list.append(req)
                 else:
                     # Target post duration reached!
-                    req.post_frames.append((now, frame.copy()))
+                    req.encoded_post.append((now, encoded))
                     req.completed = True
                     requests_to_compile.append(req)
             self._active_requests[camera_id] = remaining_list
@@ -193,6 +219,62 @@ class EventClipManager:
         # Submit completed clip requests to background thread pool
         for req in requests_to_compile:
             self._executor.submit(self._compile_live_clip, req)
+
+    def flush(self, camera_id: str) -> None:
+        """
+        End of a finite stream: compile pending clips with the frames collected so
+        far, then drop the camera's buffer so it can't leak into the next video.
+        """
+        with self._lock:
+            pending = self._active_requests.pop(camera_id, [])
+            self._buffers.pop(camera_id, None)
+        for req in pending:
+            req.completed = True
+            self._executor.submit(self._compile_live_clip, req)
+
+    def extract_clips_from_video(
+        self,
+        video_path: str,
+        events: List[Tuple[str, float]],
+        fps: float
+    ) -> Dict[str, Tuple[bool, str]]:
+        """
+        Cuts one clip per (event_id, event_time) out of a video file in a single
+        pass, holding only one clip window of frames in memory.
+        """
+        results: Dict[str, Tuple[bool, str]] = {}
+        pending = sorted(events, key=lambda e: e[1])
+        window: deque = deque()
+        cap = cv2.VideoCapture(video_path)
+        span = self.default_pre_seconds + self.default_post_seconds
+
+        def emit(event_id: str, event_time: float) -> None:
+            results[event_id] = self.extract_offline_clip(
+                frames_with_timestamps=list(window),
+                event_time=event_time,
+                output_path=os.path.join(self.output_dir, f"event_{event_id}.mp4"),
+                event_id=event_id,
+                fps=fps
+            )
+
+        try:
+            idx = 0
+            while pending:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                ts = idx / fps
+                idx += 1
+                window.append((ts, frame))
+                while pending and ts >= pending[0][1] + self.default_post_seconds:
+                    emit(*pending.pop(0))
+                while window and window[0][0] < ts - span:
+                    window.popleft()
+            for event_id, event_time in pending:  # events near the end of the file
+                emit(event_id, event_time)
+        finally:
+            cap.release()
+        return results
 
     def trigger_clip(
         self,
@@ -220,7 +302,7 @@ class EventClipManager:
 
         buf = self._get_buffer(camera_id)
         start_time = now - pre_sec
-        pre_frames = buf.get_slice(start_time, now)
+        pre_frames = buf.get_encoded_slice(start_time, now)
 
         req = EventClipRequest(
             event_id=eid,
@@ -245,7 +327,7 @@ class EventClipManager:
         """Background compilation worker for live camera clips."""
         try:
             # Combine pre-frames and post-frames in chronological order
-            all_frames_with_ts = req.pre_frames + req.post_frames
+            all_frames_with_ts = req.encoded_pre + req.encoded_post
             if not all_frames_with_ts:
                 log.warning(f"No frames available to compile clip for event {req.event_id}")
                 if req.on_complete:
@@ -260,7 +342,7 @@ class EventClipManager:
                     fps = round(len(all_frames_with_ts) / duration, 2)
                     fps = max(5.0, min(60.0, fps))
 
-            raw_frames = [f for _, f in all_frames_with_ts]
+            raw_frames = [_decode_frame(f) for _, f in all_frames_with_ts]
             success = self._write_mp4(raw_frames, req.output_path, fps=fps)
 
             if req.on_complete:
@@ -334,20 +416,21 @@ class EventClipManager:
         if os.path.exists(ffmpeg_bin) or shutil.which("ffmpeg"):
             try:
                 cmd = [
-                    ffmpeg_bin, "-y",
+                    ffmpeg_bin, "-y", "-loglevel", "error",
                     "-f", "rawvideo",
                     "-vcodec", "rawvideo",
                     "-s", f"{w}x{h}",
                     "-pix_fmt", "bgr24",
                     "-r", str(fps),
                     "-i", "-",
+                    "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",  # yuv420p needs even dimensions
                     "-c:v", "libx264",
                     "-pix_fmt", "yuv420p",
                     "-preset", "veryfast",
                     "-movflags", "+faststart",
                     output_path
                 ]
-                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 for f in frames:
                     if f.shape[0] != h or f.shape[1] != w:
                         f = cv2.resize(f, (w, h))
@@ -379,6 +462,7 @@ class EventClipManager:
                     trans_cmd = [
                         ffmpeg_bin, "-y",
                         "-i", temp_raw_path,
+                        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                         "-c:v", "libx264",
                         "-pix_fmt", "yuv420p",
                         "-preset", "veryfast",

@@ -10,6 +10,7 @@ Key design decisions:
 """
 import os
 import logging
+import threading
 import numpy as np  # type: ignore
 import faiss  # type: ignore
 
@@ -276,9 +277,13 @@ class VectorDB:
 _vector_db: VectorDB | None = None
 
 
+_create_lock = threading.Lock()
+
+
 def get_vector_db() -> VectorDB:
     """Get or create the global VectorDB instance."""
     global _vector_db
-    if _vector_db is None:
-        _vector_db = VectorDB()
+    with _create_lock:  # callers run in worker threads
+        if _vector_db is None:
+            _vector_db = VectorDB()
     return _vector_db

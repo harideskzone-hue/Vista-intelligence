@@ -32,6 +32,7 @@
             },
         }
     </script>
+    <script src="/static/js/vista-escape.js"></script>
 </head>
 
 <body class="bg-background-base dark:bg-background-dark font-sans text-text-primary dark:text-gray-100 antialiased min-h-screen flex flex-col">
@@ -221,7 +222,7 @@
             const icon = type === 'error' ? 'error' : type === 'success' ? 'check_circle' : 'info';
             const iconColor = type === 'error' ? 'text-red-500' : type === 'success' ? 'text-green-500' : 'text-blue-500';
             
-            el.innerHTML = `<span class="material-symbols-outlined ${iconColor}">${icon}</span><p class="text-sm font-medium flex-1">${msg}</p>`;
+            el.innerHTML = `<span class="material-symbols-outlined ${iconColor}">${icon}</span><p class="text-sm font-medium flex-1">${esc(msg)}</p>`;
             
             container.appendChild(el);
             setTimeout(() => {

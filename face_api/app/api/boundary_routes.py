@@ -185,7 +185,8 @@ async def test_uploaded_video(
 
     bm = get_boundary_manager()
     temp_dir = tempfile.mkdtemp(prefix="boundary_test_")
-    temp_video_path = os.path.join(temp_dir, filename)
+    # basename() so a crafted filename can't write outside temp_dir
+    temp_video_path = os.path.join(temp_dir, os.path.basename(filename.replace("\\", "/")) or f"upload{ext}")
 
     try:
         with open(temp_video_path, "wb") as f:

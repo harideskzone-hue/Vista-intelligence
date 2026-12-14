@@ -21,6 +21,7 @@ Architecture:
 """
 
 import os
+import secrets
 import time
 import logging
 import threading
@@ -39,9 +40,11 @@ router = APIRouter(prefix="/api/camera", tags=["remote_camera"])
 _SESSION_SECRET_PATH = os.environ.get(
     "SESSION_SECRET_PATH",
     os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.abspath(__file__))))),
-        "data", ".session_secret"
+        os.environ.get("SIH26187_DATA") or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__))))),
+            "data"),
+        ".session_secret"
     )
 )
 
@@ -67,8 +70,8 @@ def _check_token(token: Optional[str], auth_header: Optional[str] = None) -> boo
     if auth_header:
         parts = auth_header.split(None, 1)
         if len(parts) == 2 and parts[0].lower() == "bearer":
-            return parts[1].strip() == secret
-    return token == secret
+            return secrets.compare_digest(parts[1].strip().encode(), secret.encode())
+    return token is not None and secrets.compare_digest(token.encode(), secret.encode())
 
 
 # -- VirtualCameraStream ------------------------------------------------------
@@ -197,6 +200,8 @@ def unregister_remote_stream(cam_id: str):
         if stream:
             stream.stop()
             log.info(f"[REMOTE] Unregistered stream: {cam_id}")
+    with _REMOTE_FRAME_LOCK:
+        _REMOTE_FRAME_IDS.pop(cam_id, None)  # don't keep serving the last frame
 
 
 # -- WebSocket Endpoint -------------------------------------------------------

@@ -2,6 +2,8 @@ from typing import Dict, List, Optional, Any, Union
 import logging
 import uuid
 import threading
+import time
+import base64
 import numpy as np  # type: ignore
 
 from app.config import SIMILARITY_THRESHOLD, MIN_DET_SCORE  # type: ignore
@@ -18,12 +20,17 @@ from edge.face.matcher import FaceMatcher
 from edge.face.types import FaceDetection, QualityDecision
 from edge.face.best_frame import BestFrameSelector
 from edge.face.duplicate_filter import DuplicateFilter
-import hashlib
 
 log = logging.getLogger("face_service")
 
 # Global lock to prevent concurrent FastAPI threads from corrupting FAISS or SQLite
 _service_lock = threading.Lock()
+_init_lock = threading.Lock()
+
+# Live recognition keeps adding embeddings; only the newest ones per person are kept
+MAX_LIVE_EMBEDDINGS_PER_PERSON = 20
+
+_size_cache = None  # (data_dir, time, sizes) for the health endpoint
 
 # Global instances for edge components
 _identity_manager = None
@@ -35,22 +42,23 @@ _duplicate_filter = None
 
 def _get_edge_components():
     global _identity_manager, _watchlist, _temporal_matcher, _face_matcher, _best_frame_selector, _duplicate_filter
-    if _identity_manager is None:
-        data_dir = os.environ.get("SIH26187_DATA", "data")
-        db_path = os.path.join(data_dir, "identities.sqlite")
-        index_path = os.path.join(data_dir, "watchlist.faiss")
+    with _init_lock:
+        if _identity_manager is None:
+            data_dir = os.environ.get("SIH26187_DATA", "data")
+            db_path = os.path.join(data_dir, "identities.sqlite")
+            index_path = os.path.join(data_dir, "watchlist.faiss")
         
-        _identity_manager = IdentityManager(db_path)
-        _watchlist = Watchlist(_identity_manager, index_path)
-        _temporal_matcher = TemporalMatcher(confirmation_frames=2, switch_frames=3)
-        _face_matcher = FaceMatcher(
-            watchlist=_watchlist,
-            temporal_matcher=_temporal_matcher,
-            operational_threshold=0.5,
-            margin_threshold=0.1
-        )
-        _best_frame_selector = BestFrameSelector()
-        _duplicate_filter = DuplicateFilter(phash_threshold=5)
+            _identity_manager = IdentityManager(db_path)
+            _watchlist = Watchlist(_identity_manager, index_path)
+            _temporal_matcher = TemporalMatcher(confirmation_frames=2, switch_frames=3)
+            _face_matcher = FaceMatcher(
+                watchlist=_watchlist,
+                temporal_matcher=_temporal_matcher,
+                operational_threshold=0.5,
+                margin_threshold=0.1
+            )
+            _best_frame_selector = BestFrameSelector()
+            _duplicate_filter = DuplicateFilter(phash_threshold=5)
     return _identity_manager, _watchlist, _temporal_matcher, _face_matcher, _best_frame_selector, _duplicate_filter
 
 
@@ -95,7 +103,7 @@ class FaceService:
             update_fields = []
             update_values = []
             for k, v in updates.items():
-                if k in allowed_keys:
+                if k in allowed_keys and v is not None:  # columns are NOT NULL
                     update_fields.append(f"{k} = ?")
                     update_values.append(v)
             
@@ -151,11 +159,13 @@ class FaceService:
             import numpy as np
             
             decoded_images = []
+            decoded_bytes = []  # original bytes, index-aligned with decoded_images
             for img_data in images_data:
                 nparr = np.frombuffer(img_data, np.uint8)
                 img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
                 if img is not None:
                     decoded_images.append(img)
+                    decoded_bytes.append(img_data)
                     
             if not decoded_images:
                 return {'success': False, 'error': 'No valid images provided'}
@@ -163,17 +173,16 @@ class FaceService:
             try:
                 result = enrollment.add_reference_images(person_id, decoded_images)
                 
-                # Save physical files
+                # Save physical files (only the accepted images, at the path recorded in the DB)
                 import os
-                data_dir = os.environ.get("SIH26187_DATA", "data")
-                for face_img, img_data in zip(result['valid_images'], [images_data[i] for i in range(len(images_data)) if i not in [r['index'] for r in result['rejected_details']]]):
-                    full_path = os.path.join(data_dir, face_img.path.lstrip('/data/'))
-                    os.makedirs(os.path.dirname(full_path), exist_ok=True)
-                    with open(full_path, 'wb') as img_file:
+                rejected_idx = {r['index'] for r in result['rejected_details']}
+                accepted = [d for i, d in enumerate(decoded_bytes) if i not in rejected_idx]
+                for face_img, img_data in zip(result['valid_images'], accepted):
+                    os.makedirs(os.path.dirname(face_img.path), exist_ok=True)
+                    with open(face_img.path, 'wb') as img_file:
                         img_file.write(img_data)
                     
                 del result['valid_images']
-                del result['valid_embeddings']
                 return result
             except EnrollmentError as e:
                 return {'success': False, 'error': str(e)}
@@ -193,13 +202,18 @@ class FaceService:
         recordings_bytes = 0
         reference_images_bytes = 0
         
-        if os.path.exists(data_dir):
+        global _size_cache
+        cached = _size_cache if _size_cache and _size_cache[0] == data_dir and time.time() - _size_cache[1] < 10 else None
+        if not cached and os.path.exists(data_dir):
             for dirpath, _, filenames in os.walk(data_dir):
                 for f in filenames:
                     fp = os.path.join(dirpath, f)
                     if os.path.islink(fp):
                         continue
-                    sz = os.path.getsize(fp)
+                    try:
+                        sz = os.path.getsize(fp)
+                    except OSError:  # removed between listing and stat
+                        continue
                     total_size += sz
                     
                     if f.endswith('.db') or f.endswith('.index') or f.endswith('.json'):
@@ -211,6 +225,12 @@ class FaceService:
                     elif os.sep + 'persons' + os.sep in fp or fp.endswith(os.sep + 'persons'):
                         reference_images_bytes += sz
                         
+        if cached:
+            total_size, database_bytes, evidence_bytes, recordings_bytes, reference_images_bytes = cached[2]
+        else:
+            _size_cache = (data_dir, time.time(), (total_size, database_bytes, evidence_bytes,
+                                                   recordings_bytes, reference_images_bytes))
+
         # Get Network Counters
         net_io = psutil.net_io_counters()
         
@@ -403,11 +423,13 @@ class FaceService:
             import numpy as np
             
             images_np = []
+            decoded_bytes = []  # original bytes, index-aligned with images_np
             for img_data in images_data:
                 nparr = np.frombuffer(img_data, np.uint8)
                 img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
                 if img is not None:
                     images_np.append(img)
+                    decoded_bytes.append(img_data)
                     
             if not images_np:
                 return {'success': False, 'error': 'No valid images provided'}
@@ -416,12 +438,16 @@ class FaceService:
             try:
                 res = enrollment.enroll_bulk(person_id, name, role, images_np, classification=classification)
                 
-                # Store the bytes of accepted images in the storage layer as well for UI viewing
-                # We do not have exactly which ones were accepted here easily, so we just store all provided 
-                # wait, for reference images it's better to store only if they passed. But for now we just use the UI storage logic.
-                # Since bulk enrollment skips invalid images, let's just save the first valid one or all of them.
-                for img_data in images_data:
-                    storage.save_image(person_id, img_data, 1.0)
+                # Keep a copy of the accepted images in the storage layer for UI viewing.
+                # The person is already enrolled, so a failed copy must not fail the request.
+                rejected_idx = {r['index'] for r in res['rejected_details']}
+                for i, img_data in enumerate(decoded_bytes):
+                    if i in rejected_idx:
+                        continue
+                    try:
+                        storage.save_image(person_id, img_data, 1.0)
+                    except Exception as e:
+                        log.warning(f"enroll: could not store image {i} for {person_id}: {e}")
                 
                 return {
                     'success': True, 
@@ -500,12 +526,14 @@ class FaceService:
                 is_dup, dup_reason = dup_filter.is_duplicate(person_id, image_data, image, im.check_duplicate_image)
                 
                 if is_new_best and not is_dup:
-                    # Save evidence to old storage
-                    storage.save_image(person_id, image_data, det_score)
+                    # Save evidence to old storage, marked so retention cleanup can expire it
+                    image_id = storage.save_image(person_id, image_data, det_score)
+                    storage.set_image_source(image_id, "live_evidence")
                     
                     # Update edge identity manager with the new embedding and hash
-                    sha256_hash = hashlib.sha256(image_data).hexdigest()
-                    im.add_embedding(person_id, embedding.tobytes(), sha256_hash, det_score, "live_recognition")
+                    im.add_embedding(person_id, embedding.tobytes(), "v1", det_score, "live_recognition")
+                    if im.prune_embeddings(person_id, "live_recognition", MAX_LIVE_EMBEDDINGS_PER_PERSON):
+                        wl.rebuild_index()
                     
                     dup_filter.register_image(person_id, image)
                     action = 'saved_evidence'
@@ -551,7 +579,22 @@ class FaceService:
             log.info("search: %s", error_msg)
             return {'success': False, 'error': error_msg}
 
-        matches = vector_db.search(embedding, top_k=1)
+        with _service_lock:
+            matches = vector_db.search(embedding, top_k=1)
+            if not matches or matches[0][1] < SIMILARITY_THRESHOLD:
+                im, wl, *_ = _get_edge_components()
+                edge = wl.search(embedding, top_k=1)
+                if edge and edge[0][2] >= SIMILARITY_THRESHOLD:
+                    person_id, _, similarity = edge[0]
+                    person = im.get_person(person_id)
+                    return {
+                        'success': True,
+                        'match': True,
+                        'person_id': person_id,
+                        'name': person.display_name,
+                        'similarity': float(f"{similarity:.4f}"),
+                        'images': self._edge_images(im, person_id)
+                    }
 
         log.info("search: best_match=%s  threshold=%.3f",
                  f"{matches[0][0]} @ {matches[0][1]:.4f}" if matches else "none",
@@ -606,7 +649,7 @@ class FaceService:
             person = storage.get_person_by_id_or_name(name)
 
         if not person:
-            return {'success': False, 'error': 'Person not found'}
+            return self._get_edge_person(pid, name)
 
         images = storage.get_all_images(person['id'])
         image_data = [
@@ -631,12 +674,43 @@ class FaceService:
             'images': image_data
         }
 
+    def _edge_images(self, im, person_id: str) -> list:
+        images = []
+        for image_id in im.get_reference_images(person_id):
+            data = self.get_image_bytes(image_id)
+            if data:
+                images.append({'image': base64.b64encode(data).decode('utf-8'), 'score': 1.0, 'id': image_id})
+        return images
+
+    def _get_edge_person(self, pid: Optional[str], name: Optional[str]) -> Dict[str, Any]:
+        im = _get_edge_components()[0]
+        person = im.get_person(pid) if pid else next(
+            (p for p in im.get_all_persons() if p.display_name == name), None)
+        if not person:
+            return {'success': False, 'error': 'Person not found'}
+        images = self._edge_images(im, person.person_id)
+        return {
+            'success': True,
+            'person': {
+                'id': person.person_id,
+                'name': person.display_name,
+                'image_count': len(images),
+                'created_at': person.created_at.isoformat()
+            },
+            'person_id': person.person_id,
+            'name': person.display_name,
+            'images': images
+        }
+
     def assign_name(self, person_id: str, name: str) -> Dict[str, Any]:
         """Assign a name to a person ID."""
         storage, _, _ = self._get_deps()
 
         person = storage.get_person(person_id)
         if not person:
+            if _get_edge_components()[0].get_person(person_id):
+                result = self.update_person_edge(person_id, {'display_name': str(name)})
+                return {'success': True, 'person_id': person_id, 'name': name} if result['success'] else result
             return {'success': False, 'error': 'Person not found'}
 
         success = storage.assign_name(person_id, name)
@@ -657,6 +731,8 @@ class FaceService:
             try:
                 # Atomically drop all SQLite records + files
                 im.delete_person(person_id)
+                # Also remove the copies held by the legacy storage layer
+                self._get_deps()[0].delete_person(person_id)
                 # Resync FAISS to DB
                 wl.rebuild_index()
                 log.info(f"delete: person {person_id} removed completely.")
@@ -713,6 +789,19 @@ class FaceService:
         storage, _, _ = self._get_deps()
         return storage.get_image_bytes(image_id)
 
+    def reset_all(self) -> None:
+        """Delete every person, image and embedding from both stores."""
+        global _identity_manager
+        with _service_lock:
+            storage, vector_db, _ = self._get_deps()
+            im, wl, *_ = _get_edge_components()
+            for person in im.get_all_persons():
+                im.delete_person(person.person_id)
+            wl.rebuild_index()
+            storage.reset()
+            vector_db.reset()
+            _identity_manager = None  # also drops matcher/duplicate-filter memory
+
     def run_storage_cleanup(self, retention_days: int = None) -> Dict[str, Any]:
         """Run storage cleanup for expired evidence and recordings."""
         if retention_days is None:
@@ -724,6 +813,7 @@ class FaceService:
                 im, _, _, _, _, _ = _get_edge_components()
                 
                 ev_deleted = im.cleanup_old_evidence(retention_days)
+                ev_deleted += storage.cleanup_live_evidence(retention_days)
                 
                 # Cleanup old recordings (using core/storage)
                 rec_deleted = storage.cleanup_recordings(retention_days)

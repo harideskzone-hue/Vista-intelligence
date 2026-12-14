@@ -485,7 +485,13 @@ def test_real_uploaded_video_with_detector_and_tracker(temp_dir):
     bm = BoundaryManager(config_path=os.path.join(temp_dir, "cfg.json"), event_hub=hub, clip_manager=clip_mgr)
 
     # Load person image
-    person_img = cv2.imread("/Users/hariharans/Documents/SIH26187/wanted_persons/Test_Person/Image segregation/darshan/darshan-1.jpeg")
+    # Needs a photo of a person that is not committed to the repository
+    person_path = os.environ.get(
+        "VISTA_TEST_PERSON_IMAGE",
+        "/Users/hariharans/Documents/SIH26187/wanted_persons/Test_Person/Image segregation/darshan/darshan-1.jpeg")
+    if not os.path.exists(person_path):
+        pytest.skip(f"Person photo not found; set VISTA_TEST_PERSON_IMAGE (tried {person_path})")
+    person_img = cv2.imread(person_path)
     assert person_img is not None
 
     person_h, person_w = 160, 120

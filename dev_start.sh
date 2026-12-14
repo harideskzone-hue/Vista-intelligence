@@ -85,7 +85,6 @@ cleanup() {
 
     echo -e "${GREEN}[Launcher] ✓  All services stopped.${NC}"
 }
-trap cleanup EXIT INT TERM
 
 # ═══════════════════════════════════════════════════════════════════════════
 # CHECK 1: Idempotency — prevent duplicate launches
@@ -100,6 +99,9 @@ if [ -f "$LOCK_FILE" ]; then
     rm -f "$LOCK_FILE"
 fi
 echo $$ > "$LOCK_FILE"
+# Armed only after the lock is ours: cleanup stops services and removes the lock,
+# which must not happen when a second launcher exits on the check above.
+trap cleanup EXIT INT TERM
 
 # ═══════════════════════════════════════════════════════════════════════════
 # CHECK 2: Python version (require 3.10–3.12)

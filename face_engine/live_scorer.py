@@ -21,6 +21,19 @@ import os
 
 # Add face_api to sys path to import Storage
 _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Same data directory resolution as face_api/app/config.py
+_DATA_DIR = os.path.abspath(os.environ.get("SIH26187_DATA") or os.path.join(_root, "data"))
+
+
+def _internal_headers() -> dict:
+    """Header that lets this process call face_api when dashboard login is enforced."""
+    try:
+        with open(os.path.join(_DATA_DIR, ".session_secret")) as f:
+            return {"x-internal-token": f.read().strip()}
+    except OSError:
+        return {}
+
 sys.path.insert(0, _root)
 sys.path.insert(0, os.path.join(_root, "face_api"))
 try:
@@ -210,8 +223,10 @@ def _preflight():
                 sys.path.insert(0, _ENGINE_DIR)
                 from model_manager import download_missing  # type: ignore
                 download_missing()
-            except Exception:
-                pass
+                if os.path.isfile(path):
+                    checks[-1] = ("✓", m, f"{os.path.getsize(path) / 1e6:.1f} MB")
+            except Exception as e:
+                print(f"[PREFLIGHT] Auto-download of {m} failed: {e}")
 
     for m in optional_models:
         path = os.path.join(_MODELS_DIR, m)
@@ -286,6 +301,27 @@ def _preflight():
     return True
 
 
+def _transcode_to_h264(path: str) -> None:
+    """Re-encode a recording in place so browsers can play it. Keeps the original on failure."""
+    import shutil
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not os.path.exists(path):
+        return
+    tmp = path + ".h264.mp4"
+    try:
+        done = subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-i", path, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-movflags", "+faststart", tmp],
+            timeout=600)
+        if done.returncode == 0 and os.path.getsize(tmp) > 0:
+            os.replace(tmp, path)
+    except Exception as e:
+        print(f"[CAM] Could not convert recording {path}: {e}")
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 # ── Threaded camera reader ────────────────────────────────────────────────────
 class CameraStream:
     def __init__(self, src):
@@ -296,7 +332,9 @@ class CameraStream:
         # AVFoundation backend on macOS to prevent the OBSENSOR (Orbbec depth
         # camera) backend from intercepting the device and failing.
         if isinstance(src, int):
-            self.stream = cv2.VideoCapture(src, cv2.CAP_AVFOUNDATION)
+            # AVFoundation only exists on macOS; elsewhere let OpenCV pick the backend.
+            backend = cv2.CAP_AVFOUNDATION if sys.platform == "darwin" else cv2.CAP_ANY
+            self.stream = cv2.VideoCapture(src, backend)
             self.stream.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
             # ── USB BANDWIDTH FIX ──────────────────────────────────────────────────────
             # macOS AVFoundation frequently ignores the MJPEG FOURCC request and falls
@@ -746,16 +784,8 @@ class RemoteCameraSource:
             try:
                 req = urllib.request.Request(self._base_url, method="GET")
                 # Load session token for auth (mirrors how live_scorer calls face_api)
-                try:
-                    _secret_path = os.path.join(
-                        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "data", ".session_secret"
-                    )
-                    if os.path.exists(_secret_path):
-                        token = open(_secret_path).read().strip()
-                        req.add_header("x-internal-token", token)
-                except Exception:
-                    pass
+                for key, value in _internal_headers().items():
+                    req.add_header(key, value)
 
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     if resp.status == 204:
@@ -857,6 +887,11 @@ class CameraProcessor:
         # Use hardware-accelerated AVC1 (H.264) instead of CPU-heavy MP4V
         fourcc = cv2.VideoWriter_fourcc(*'avc1')
         self.video_writer = cv2.VideoWriter(self.recording_path, fourcc, fps, (w, h))
+        # Many OpenCV builds (e.g. the Linux pip wheels) ship no H.264 encoder and
+        # would silently record nothing: write MPEG-4 and convert when closing.
+        self.recording_needs_transcode = not self.video_writer.isOpened()
+        if self.recording_needs_transcode:
+            self.video_writer = cv2.VideoWriter(self.recording_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
         self.recording_start_time = time.time()
         self.recording_frames = 0
         
@@ -882,7 +917,8 @@ class CameraProcessor:
         
         # Insert metadata
         try:
-            _storage.start_recording(self.cam_id, self.cam_label, filename)
+            # Keep the DB row's id so _close_segment updates the right record
+            self.recording_id = _storage.start_recording(self.cam_id, self.cam_label, filename)
         except Exception as e:
             print(f"[CAM] DB Error starting recording: {e}")
             
@@ -890,20 +926,33 @@ class CameraProcessor:
         if hasattr(self, 'record_thread_active'):
             self.record_thread_active = False
         if hasattr(self, 'record_thread') and self.record_thread:
-            self.record_thread.join(timeout=1.0)
+            # Let the queue drain before the writer is released underneath the thread
+            self.record_thread.join(timeout=10.0)
             self.record_thread = None
             
         if hasattr(self, 'video_writer') and self.video_writer:
             self.video_writer.release()
             self.video_writer = None
             if self.recording_start_time and hasattr(self, 'recording_id') and _storage:
+                rec_id, path = self.recording_id, self.recording_path
                 duration = time.time() - self.recording_start_time
-                size = os.path.getsize(self.recording_path) if os.path.exists(self.recording_path) else 0
                 end_time = datetime.datetime.now().isoformat()
-                try:
-                    _storage.finish_recording(self.recording_id, end_time, duration, size)
-                except Exception as e:
-                    print(f"[CAM] DB Error finishing recording: {e}")
+                needs_transcode = getattr(self, 'recording_needs_transcode', False)
+
+                def _finalise():
+                    if needs_transcode:
+                        _transcode_to_h264(path)
+                    size = os.path.getsize(path) if os.path.exists(path) else 0
+                    try:
+                        _storage.finish_recording(rec_id, end_time, duration, size)
+                    except Exception as e:
+                        print(f"[CAM] DB Error finishing recording: {e}")
+
+                if needs_transcode:
+                    # Off the frame loop; non-daemon so it completes on shutdown
+                    threading.Thread(target=_finalise, daemon=False).start()
+                else:
+                    _finalise()
             self.recording_start_time = None
 
     def process_frame(self) -> None:
@@ -1011,7 +1060,7 @@ class CameraProcessor:
                     'enhancement_mode': self.enhancement_mode
                 }
                 try:
-                    headers={"x-internal-token": open("/Users/hariharans/Documents/SIH26187/data/.session_secret").read().strip()} if __import__("os").path.exists("/Users/hariharans/Documents/SIH26187/data/.session_secret") else {}
+                    headers = _internal_headers()
                     API_PORT = int(os.environ.get("PORT", 5001))
                     res = requests.post(f"http://localhost:{API_PORT}/api/recognize_live", files=files, data=data, headers=headers, timeout=2.0)
                     if res.status_code == 200:
@@ -1072,7 +1121,7 @@ class CameraProcessor:
 # ── Remote Camera IPC State ────────────────────────────────────────────────    
 _CAMERA_STATE_FILE = os.environ.get(
     "CAMERAS_STATE_PATH",
-    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "camera_state.json")
+    os.path.join(_DATA_DIR, "camera_state.json")
 )
 
 def _is_system_active() -> bool:
@@ -1182,6 +1231,15 @@ def main():
     retry_times: dict[str, float]            = {}   # cam_id → next retry timestamp
     retry_counts: dict[str, int]             = {}   # cam_id → number of retries
     _connecting_cams = set()
+    wanted_ids: set = set()                  # cameras that should be running now
+    signatures: dict[str, tuple]             = {}   # cam_id → (source, mode) in use
+
+    def _signature(cfg: dict) -> tuple:
+        return str(cfg.get('source')), cfg.get('enhancement_mode', 'AUTO')
+
+    def _drop_stream_data(cid: str):
+        _STREAM_FRAMES.pop(cid, None)
+        _STREAM_BUFFERS.pop(cid, None)
 
     def _sync_processors(configs: list):
         """
@@ -1190,8 +1248,13 @@ def main():
         """
         desired_ids = {c['id'] for c in configs}
 
-        # Stop processors for removed cameras
-        removed_ids = set(processors.keys()) - desired_ids
+        wanted_ids.clear()
+        wanted_ids.update(desired_ids)
+
+        # Stop processors for removed cameras, and restart ones whose config changed
+        changed_ids = {c['id'] for c in configs
+                       if c['id'] in processors and signatures.get(c['id']) != _signature(c)}
+        removed_ids = (set(processors.keys()) - desired_ids) | changed_ids
         for cid in removed_ids:
             print(f"  [CAM] Stopping removed camera: {cid}")
             try:
@@ -1201,6 +1264,7 @@ def main():
             processors.pop(cid, None)
             retry_times.pop(cid, None)
             retry_counts.pop(cid, None)
+            _drop_stream_data(cid)
 
         # Start processors for new cameras (not already running)
         for cam_cfg in configs:
@@ -1214,18 +1278,27 @@ def main():
             _connecting_cams.add(cid)
             
             def _connect_worker(c_cfg, c_id):
-                proc = _start_processor(c_cfg, face_det)
-                if proc:
-                    processors[c_id] = proc
-                    retry_times.pop(c_id, None)
-                    retry_counts.pop(c_id, None)
-                else:
-                    count = retry_counts.get(c_id, 0)
-                    delay = _CAM_RETRY_DELAYS[min(count, len(_CAM_RETRY_DELAYS) - 1)]
-                    retry_counts[c_id] = count + 1
-                    retry_times[c_id] = time.time() + delay
-                    print(f"  [CAM] Will retry {c_id} in {delay}s")
-                _connecting_cams.remove(c_id)
+                try:
+                    try:
+                        proc = _start_processor(c_cfg, face_det)
+                    except Exception as e:
+                        print(f"  [CAM] Error while starting {c_id}: {e}")
+                        proc = None
+                    if proc and c_id not in wanted_ids:
+                        proc.stop()  # removed or system stopped while connecting
+                    elif proc:
+                        signatures[c_id] = _signature(c_cfg)
+                        processors[c_id] = proc
+                        retry_times.pop(c_id, None)
+                        retry_counts.pop(c_id, None)
+                    else:
+                        count = retry_counts.get(c_id, 0)
+                        delay = _CAM_RETRY_DELAYS[min(count, len(_CAM_RETRY_DELAYS) - 1)]
+                        retry_counts[c_id] = count + 1
+                        retry_times[c_id] = time.time() + delay
+                        print(f"  [CAM] Will retry {c_id} in {delay}s")
+                finally:
+                    _connecting_cams.discard(c_id)
                 
             threading.Thread(target=_connect_worker, args=(cam_cfg, cid), daemon=True).start()
             time.sleep(1.5) # Stagger initialization to prevent USB bus lockup
@@ -1244,8 +1317,10 @@ def main():
             if not target_active:
                 if system_active:
                     print("\n  [SYSTEM] Remote stop signal received. Shutting down hardware...")
-                    for proc in processors.values():
+                    wanted_ids.clear()
+                    for cid, proc in list(processors.items()):
                         proc.stop()
+                        _drop_stream_data(cid)
                     processors.clear()
                     retry_times.clear()
                     retry_counts.clear()

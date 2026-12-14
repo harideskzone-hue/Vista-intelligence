@@ -2,6 +2,7 @@
 Face Encoder Module
 Handles face detection, alignment, and embedding extraction using InsightFace.
 """
+import threading
 import numpy as np  # type: ignore
 import cv2  # type: ignore
 from insightface.app import FaceAnalysis  # type: ignore
@@ -166,9 +167,13 @@ class FaceEncoder:
 _encoder: FaceEncoder | None = None
 
 
+_create_lock = threading.Lock()
+
+
 def get_encoder() -> FaceEncoder:
     """Get or create the global FaceEncoder instance."""
     global _encoder
-    if _encoder is None:
-        _encoder = FaceEncoder()
+    with _create_lock:  # callers run in worker threads
+        if _encoder is None:
+            _encoder = FaceEncoder()
     return _encoder

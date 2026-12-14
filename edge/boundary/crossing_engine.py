@@ -54,6 +54,10 @@ class CrossingEngine:
         # (boundary_id, track_id) -> last_event_timestamp
         self._last_event_time: Dict[Tuple[str, int], float] = {}
 
+        # (boundary_id, track_id) -> last BORDER_TOUCH; kept separate so that a
+        # touch never puts the crossing that follows it on cooldown
+        self._last_touch_time: Dict[Tuple[str, int], float] = {}
+
         # (boundary_id, track_id) -> is_currently_touching
         self._in_touch_zone: Dict[Tuple[str, int], bool] = {}
 
@@ -107,9 +111,11 @@ class CrossingEngine:
                 dist = point_to_segment_distance(anchor, line)
                 was_touching = self._in_touch_zone.get((boundary_id, tid), False)
                 if dist <= touch_tolerance_px:
-                    if not was_touching and not self._is_on_cooldown(boundary_id, tid, now):
+                    last_touch = self._last_touch_time.get((boundary_id, tid))
+                    recently_touched = last_touch is not None and now - last_touch < self.cooldown_seconds
+                    if not was_touching and not recently_touched and not self._is_on_cooldown(boundary_id, tid, now):
                         self._in_touch_zone[(boundary_id, tid)] = True
-                        self._last_event_time[(boundary_id, tid)] = now
+                        self._last_touch_time[(boundary_id, tid)] = now
                         touch_ev = CrossingEvent(
                             track_id=tid,
                             class_name=obs.class_name,
@@ -252,12 +258,18 @@ class CrossingEngine:
             keys_to_del = [k for k in self._last_event_time if k[1] == tid]
             for k in keys_to_del:
                 self._last_event_time.pop(k, None)
+            # Same for touch state (was never pruned)
+            for store in (self._in_touch_zone, self._last_touch_time):
+                for k in [k for k in store if k[1] == tid]:
+                    store.pop(k, None)
 
     def reset(self) -> None:
         """Resets all internal crossing engine state."""
         self._prev_line_sides.clear()
         self._prev_zone_states.clear()
         self._last_event_time.clear()
+        self._last_touch_time.clear()
+        self._in_touch_zone.clear()
         self._last_seen.clear()
         self.total_crossings = 0
         self.total_intrusions = 0

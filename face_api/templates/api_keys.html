@@ -42,6 +42,7 @@
         details>summary::-webkit-details-marker{display:none}
         pre,code{font-family:'JetBrains Mono',ui-monospace,monospace}
     </style>
+    <script src="/static/js/vista-escape.js"></script>
 </head>
 
 <body class="bg-background-base dark:bg-background-dark font-sans text-text-primary dark:text-gray-100 antialiased min-h-screen flex flex-col">
@@ -362,12 +363,12 @@ function renderKeys(keys){
             ? `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-bold bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-700/40 uppercase tracking-wider"><i class="pulse-dot w-1.5 h-1.5 rounded-full bg-teal-500 inline-block not-italic"></i>Active</span>`
             : `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-700/40 uppercase tracking-wider"><i class="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block not-italic"></i>Stopped</span>`;
         const revokeBtn = a
-            ? `<button onclick="revokeKey('${k.id}','${k.name}')" title="Stop API service (Revoke key) — record is kept" class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors cursor-pointer"><span class="material-symbols-outlined text-[13px]">pause_circle</span>Revoke</button>`
-            : `<button onclick="enableKey('${k.id}','${k.name}')" title="Resume API service (Enable key)" class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded border border-teal-200 dark:border-teal-500/30 text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-900/20 hover:bg-teal-100 dark:hover:bg-teal-900/40 transition-colors cursor-pointer"><span class="material-symbols-outlined text-[13px]">play_circle</span>Enable</button>`;
-        const deleteBtn = `<button onclick="deleteKey('${k.id}','${k.name}')" title="Permanently delete API key (Clear key from database)" class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded border border-red-200 dark:border-red-500/30 text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/20 hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors cursor-pointer"><span class="material-symbols-outlined text-[13px]">delete</span>Delete</button>`;
+            ? `<button onclick="revokeKey('${k.id}','${jsArg(k.name)}')" title="Stop API service (Revoke key) — record is kept" class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors cursor-pointer"><span class="material-symbols-outlined text-[13px]">pause_circle</span>Revoke</button>`
+            : `<button onclick="enableKey('${k.id}','${jsArg(k.name)}')" title="Resume API service (Enable key)" class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded border border-teal-200 dark:border-teal-500/30 text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-900/20 hover:bg-teal-100 dark:hover:bg-teal-900/40 transition-colors cursor-pointer"><span class="material-symbols-outlined text-[13px]">play_circle</span>Enable</button>`;
+        const deleteBtn = `<button onclick="deleteKey('${k.id}','${jsArg(k.name)}')" title="Permanently delete API key (Clear key from database)" class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded border border-red-200 dark:border-red-500/30 text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/20 hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors cursor-pointer"><span class="material-symbols-outlined text-[13px]">delete</span>Delete</button>`;
         return `<div class="grid grid-cols-[2fr_1fr_1.2fr_1fr_1fr_auto] gap-3 items-center px-3 py-2.5 rounded-lg hover:bg-gray-50 dark:hover:bg-white/3 transition-colors border-b border-gray-50 dark:border-white/5 last:border-0">
-            <span class="text-sm font-medium text-text-primary dark:text-white truncate">${k.name}</span>
-            <span class="text-xs text-text-secondary dark:text-white/60 truncate">${k.state||'—'}</span>
+            <span class="text-sm font-medium text-text-primary dark:text-white truncate">${esc(k.name)}</span>
+            <span class="text-xs text-text-secondary dark:text-white/60 truncate">${esc(k.state||'—')}</span>
             <code class="text-xs text-primary dark:text-teal-300 font-mono">${k.key_prefix}&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;</code>
             <span class="text-xs text-text-tertiary">${fd(k.created_at)}</span>
             <span class="text-xs text-text-tertiary">${k.last_used?fd(k.last_used):'Never'}</span>
@@ -380,9 +381,9 @@ function renderUploads(ups){
     const el=document.getElementById('uploads-list');
     if(!ups.length){el.innerHTML=empty('No uploads via State API yet.');return;}
     el.innerHTML=ups.map(u=>`<div class="grid grid-cols-[2fr_1fr_1.5fr_1fr_1fr] gap-3 items-center px-3 py-2.5 rounded-lg hover:bg-gray-50 dark:hover:bg-white/3 transition-colors border-b border-gray-50 dark:border-white/5 last:border-0">
-        <span class="flex items-center gap-2 text-sm font-medium text-text-primary dark:text-white truncate"><span class="text-[9px] font-bold bg-blue-50 dark:bg-white/10 text-primary dark:text-teal-300 px-1.5 py-0.5 rounded shrink-0">API</span>${u.name||'—'}</span>
-        <span class="text-xs text-text-secondary dark:text-white/60">${u.source_state||'—'}</span>
-        <span class="text-xs text-text-tertiary truncate">${u.crime||'—'}${u.case_number?' · '+u.case_number:''}</span>
+        <span class="flex items-center gap-2 text-sm font-medium text-text-primary dark:text-white truncate"><span class="text-[9px] font-bold bg-blue-50 dark:bg-white/10 text-primary dark:text-teal-300 px-1.5 py-0.5 rounded shrink-0">API</span>${esc(u.name||'—')}</span>
+        <span class="text-xs text-text-secondary dark:text-white/60">${esc(u.source_state||'—')}</span>
+        <span class="text-xs text-text-tertiary truncate">${esc(u.crime||'—')}${u.case_number?' · '+esc(u.case_number):''}</span>
         <span class="text-xs text-text-tertiary">${fd(u.created_at)}</span>
         <span class="flex items-center gap-1 text-[9px] font-bold text-primary dark:text-teal-300 uppercase tracking-wider"><i class="pulse-dot w-1.5 h-1.5 rounded-full bg-primary dark:bg-teal-400 inline-block not-italic"></i>Wanted</span>
     </div>`).join('');

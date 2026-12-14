@@ -32,6 +32,7 @@
             },
         }
     </script>
+    <script src="/static/js/vista-escape.js"></script>
 </head>
 
 <body class="bg-background-base dark:bg-background-dark font-sans text-text-primary dark:text-gray-100 antialiased min-h-screen flex flex-col">
@@ -435,7 +436,7 @@
                 const mb = (r.size / 1048576).toFixed(1);
                 return `
                 <div class="bg-white dark:bg-surface-dark rounded-2xl shadow-sm border border-gray-100 dark:border-white/5 overflow-hidden flex flex-col group transition-all hover:shadow-md">
-                    <div class="aspect-video bg-gray-900 relative cursor-pointer" onclick="playRecording('${r.id}', '${r.camera_id}', '${startStr}')">
+                    <div class="aspect-video bg-gray-900 relative cursor-pointer" onclick="playRecording('${jsArg(r.id)}', '${jsArg(r.camera_id)}', '${jsArg(startStr)}')">
                         <div class="absolute inset-0 flex items-center justify-center">
                             <span class="material-symbols-outlined text-white text-5xl opacity-50 group-hover:opacity-100 transition-opacity">play_circle</span>
                         </div>
@@ -445,8 +446,8 @@
                     </div>
                     <div class="p-4 flex flex-col gap-1">
                         <div class="flex justify-between items-start">
-                            <h3 class="font-bold text-sm truncate">${r.camera_id}</h3>
-                            <span class="text-[10px] uppercase font-bold text-gray-500 bg-gray-100 dark:bg-white/10 px-2 py-0.5 rounded">${r.status}</span>
+                            <h3 class="font-bold text-sm truncate">${esc(r.camera_id)}</h3>
+                            <span class="text-[10px] uppercase font-bold text-gray-500 bg-gray-100 dark:bg-white/10 px-2 py-0.5 rounded">${esc(r.status)}</span>
                         </div>
                         <p class="text-xs text-text-tertiary mt-1">${startStr}</p>
                         <div class="flex justify-between items-center mt-3 pt-3 border-t border-gray-100 dark:border-white/10">
@@ -534,19 +535,19 @@
                         <div class="flex justify-between items-start mb-4">
                             <div class="flex items-center gap-3">
                                 <div class="w-12 h-12 rounded-full bg-gray-100 dark:bg-white/5 flex items-center justify-center text-xl font-bold text-gray-400 uppercase">
-                                    ${p.name.charAt(0)}
+                                    ${esc(p.name.charAt(0))}
                                 </div>
                                 <div>
-                                    <h3 class="font-bold text-lg leading-tight truncate w-32" title="${p.name}">${p.name}</h3>
-                                    <p class="text-xs text-text-tertiary mt-0.5 uppercase tracking-wider">${p.category}</p>
+                                    <h3 class="font-bold text-lg leading-tight truncate w-32" title="${esc(p.name)}">${esc(p.name)}</h3>
+                                    <p class="text-xs text-text-tertiary mt-0.5 uppercase tracking-wider">${esc(p.category)}</p>
                                 </div>
                             </div>
                             <div class="flex flex-col items-end gap-2">
                                 <span class="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider ${isWanted ? 'bg-red-100 text-red-700 border border-red-200' : 'bg-blue-50 text-blue-700 border border-blue-100'}">
-                                    ${p.classification}
+                                    ${esc(p.classification)}
                                 </span>
                                 <span class="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider ${p.status === 'ACTIVE' ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-600'}">
-                                    ${p.status}
+                                    ${esc(p.status)}
                                 </span>
                             </div>
                         </div>
@@ -554,7 +555,7 @@
                             ID: ${p.id}
                         </div>
                         <div class="mt-auto grid grid-cols-2 gap-2">
-                            <button onclick='openEditModal(${JSON.stringify(p).replace(/'/g, "&#39;")})' class="px-3 py-2 rounded-xl bg-gray-50 hover:bg-gray-100 text-sm font-medium transition-colors flex items-center justify-center gap-1">
+                            <button onclick='openEditModal(${esc(JSON.stringify(p))})' class="px-3 py-2 rounded-xl bg-gray-50 hover:bg-gray-100 text-sm font-medium transition-colors flex items-center justify-center gap-1">
                                 <span class="material-symbols-outlined text-[16px]">edit</span> Edit
                             </button>
                             <button onclick="deletePerson('${p.id}')" class="px-3 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 text-sm font-medium transition-colors flex items-center justify-center gap-1">
@@ -703,7 +704,7 @@
             const icon = type === 'error' ? 'error' : type === 'success' ? 'check_circle' : 'info';
             const iconColor = type === 'error' ? 'text-red-500' : type === 'success' ? 'text-green-500' : 'text-blue-500';
             
-            el.innerHTML = `<span class="material-symbols-outlined ${iconColor}">${icon}</span><p class="text-sm font-medium flex-1">${msg}</p>`;
+            el.innerHTML = `<span class="material-symbols-outlined ${iconColor}">${icon}</span><p class="text-sm font-medium flex-1">${esc(msg)}</p>`;
             
             container.appendChild(el);
             setTimeout(() => {

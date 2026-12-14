@@ -42,5 +42,6 @@ EMBEDDING_DIM = 512  # InsightFace embedding dimension
 
 # Server settings
 HOST = '0.0.0.0'
-PORT = int(os.environ.get("PORT", 7860))
-DEBUG = True
+PORT = int(os.environ.get("PORT", 5001))
+# Auto-reload for development; off unless VISTA_DEBUG is set
+DEBUG = os.environ.get("VISTA_DEBUG", "false").strip().lower() in ("1", "true", "yes")
